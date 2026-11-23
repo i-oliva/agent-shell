@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 0.97.3
-;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.19.1"))
+;; Version: 0.98.4
+;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.20.1"))
 
-(defconst agent-shell--version "0.97.3")
+(defconst agent-shell--version "0.98.4")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -16,7 +16,7 @@
 ;; in sync with it.
 (defconst agent-shell--shell-maker-minimum-version "0.98.3")
 
-(defconst agent-shell--acp-minimum-version "0.19.1")
+(defconst agent-shell--acp-minimum-version "0.20.1")
 
 ;; This package is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -312,6 +312,32 @@ are applied.  Each function is called with a range alist containing:
   :label-right - The right label range (if present)
   :padding     - The padding range with :start and :end (if present)"
   :type 'hook
+  :group 'agent-shell)
+
+(defcustom agent-shell-notice-filter-function nil
+  "Function to filter or transform notices before they are displayed.
+
+Notices are errors and stderr output reported by the agent, shown
+under the \"Notices\" section.
+
+When nil, all notices are displayed unchanged.
+
+Otherwise called with an alist containing:
+
+  :text  The notice text, without its trailing newline.  Agent stderr
+         is delivered one line per notice.
+
+Return the text to display (possibly modified), or nil to drop the
+notice.
+
+For example, to drop idle-compaction notices:
+
+  (setq agent-shell-notice-filter-function
+        (lambda (notice)
+          (unless (string-prefix-p \"[idle-compaction]\"
+                                   (map-elt notice :text))
+            (map-elt notice :text))))"
+  :type '(choice (const :tag "Display all" nil) function)
   :group 'agent-shell)
 
 (defcustom agent-shell-highlight-blocks t
@@ -5288,9 +5314,9 @@ own banner, passing along their shell-maker config."
    ;; Align bullets with the welcome text.
    (let ((agent-shell-markdown-list-line-prefix (make-string 7 ?\s)))
      (agent-shell-markdown-convert
-      "- `2026-10-13` [agent-shell 0.87 updates](https://xenodium.com/agent-shell-0-87-updates){tracking-label=\"(new)\"}
-- `2026-09-22` [agent-shell 0.78 updates](https://xenodium.com/agent-shell-0-78-updates)
-- `2026-08-15` [agent-shell 0.73 updates](https://xenodium.com/agent-shell-0-73-updates)"
+      "- `2026-11-19` [agent-shell 0.98 updates](https://xenodium.com/agent-shell-0-98-updates){tracking-label=\"(new)\"}
+- `2026-10-13` [agent-shell 0.87 updates](https://xenodium.com/agent-shell-0-87-updates){tracking-label=\"(new)\"}
+- `2026-09-22` [agent-shell 0.78 updates](https://xenodium.com/agent-shell-0-78-updates)"
       :tracking-file (locate-user-emacs-file "agent-shell/markdown-links.eld")))
    "\n\n"
    "       FUNDING\n\n"
@@ -5662,17 +5688,36 @@ the reported range down to the newly inserted chars."
   (when-let* ((untagged (text-property-not-all start end 'field 'output)))
     (add-text-properties untagged end '(field output))))
 
+(defun agent-shell--text-change-unsafe-p ()
+  "Return non-nil if a timer must not change buffer text right now.
+
+Redisplay binds `inhibit-redisplay' around the Lisp it runs, and
+`with-silent-modifications' binds `inhibit-modification-hooks'.  A
+fontification function that calls `sit-for' (as emojify does) runs due
+timers in there, and text inserted from them leaves the display iterator
+on stale positions, aborting Emacs (issue #953).
+
+For example, returns t when called from a timer that emojify's
+`sit-for' ran during fontification, and nil from an ordinary timer."
+  (or inhibit-redisplay inhibit-modification-hooks))
+
 (defun agent-shell--arm-stream-render-timer (state)
-  "Schedule STATE's pending batch without postponing an existing timer."
+  "Schedule STATE's pending batch without postponing an existing timer.
+
+When the timer fires mid-redisplay (see
+`agent-shell--text-change-unsafe-p'), the batch stays pending and the
+timer is rearmed."
   (unless (map-elt state :stream-render-timer)
     (map-put! state :stream-render-timer
               (run-at-time agent-shell--stream-render-interval nil
                            (lambda ()
                              (map-put! state :stream-render-timer nil)
-                             (when-let* ((buffer (map-elt state :buffer))
-                                         ((buffer-live-p buffer)))
-                               (with-current-buffer buffer
-                                 (agent-shell--flush-stream-render state))))))))
+                             (if (agent-shell--text-change-unsafe-p)
+                                 (agent-shell--arm-stream-render-timer state)
+                               (when-let* ((buffer (map-elt state :buffer))
+                                           ((buffer-live-p buffer)))
+                                 (with-current-buffer buffer
+                                   (agent-shell--flush-stream-render state)))))))))
 
 (defun agent-shell--cancel-stream-render-timer (state)
   "Cancel STATE's pending stream render timer, if any."
@@ -9125,21 +9170,57 @@ advertise the `systemPrompt' session capability."
     (or (map-nested-elt agent-shell--state '(:agent-config :system-prompt))
         agent-shell-system-prompt)))
 
+(cl-defun agent-shell--filter-notice (&key text)
+  "Return notice TEXT as `agent-shell-notice-filter-function' displays it.
+
+Return nil if the notice should be dropped.  The filter sees TEXT
+without its trailing newline, and the returned text always ends in one.
+
+A filter that signals or returns a non-string is reported via `message'
+and TEXT is displayed unfiltered, so a broken filter never loses
+notices.
+
+For example, with `agent-shell-notice-filter-function' set to upcase
+the text:
+
+  (agent-shell--filter-notice :text \"rate limited\\n\")
+  ;; => \"RATE LIMITED\\n\""
+  (let* ((text (string-remove-suffix "\n" text))
+         (filtered (condition-case-unless-debug err
+                       (if agent-shell-notice-filter-function
+                           (funcall agent-shell-notice-filter-function
+                                    `((:text . ,text)))
+                         text)
+                     (error
+                      (message "`agent-shell-notice-filter-function' failed: %S" err)
+                      text))))
+    (cond
+     ((null filtered)
+      nil)
+     ((stringp filtered)
+      (concat filtered "\n"))
+     (t
+      (message "`agent-shell-notice-filter-function' must return a string or nil, got: %S"
+               filtered)
+      (concat text "\n")))))
+
 (cl-defun agent-shell--subscribe-to-client-events (&key state)
   "Subscribe SHELL and STATE to ACP events."
   (acp-subscribe-to-errors
    :client (map-elt state :client)
    :on-error (lambda (acp-error)
-               (agent-shell--update-fragment
-                :state state
-                :block-id (format "%s-notices"
-                                  (map-elt state :request-count))
-                :label-left (propertize "Notices" 'font-lock-face 'agent-shell-section-heading)
-                :body (or (map-elt acp-error 'message)
-                          (map-elt acp-error 'data)
-                          "Something is up ¯\\_ (ツ)_/¯")
-                :append t
-                :above-last-prompt (not (shell-maker-busy)))))
+               (when-let* ((text (agent-shell--filter-notice
+                                  :text (or (map-elt acp-error 'message)
+                                            (map-elt acp-error 'data)
+                                            "Something is up ¯\\_ (ツ)_/¯"))))
+                 (agent-shell--update-fragment
+                  :state state
+                  :block-id (format "%s-notices"
+                                    (map-elt state :request-count))
+                  :label-left (propertize "Notices" 'font-lock-face 'agent-shell-section-heading)
+                  :body text
+                  :append t
+                  :above-last-prompt (not (shell-maker-busy))))))
   (acp-subscribe-to-notifications
    :client (map-elt state :client)
    :on-notification (lambda (acp-notification)
@@ -11363,6 +11444,7 @@ property tells `agent-shell--filter-buffer-substring' to drop the
      0 (length rendered)
      (list 'wrap-prefix wrap
            'face 'agent-shell-markdown-blockquote
+           'font-lock-face 'agent-shell-markdown-blockquote
            'agent-shell-block-quote t)
      rendered)
     (while (string-match (rx line-start ">") rendered pos)
@@ -11458,11 +11540,16 @@ indicator (see `agent-shell-busy-indicator-frames' and
 `agent-shell-prompt-busy-frames') costs no redisplay while busy.
 
 For example, with both set to \"(busy)\", a turn redraws on its starting
-tick, its first busy tick and its ending tick, and on none in between."
+tick, its first busy tick and its ending tick, and on none in between.
+
+Busy ticks landing mid-redisplay (see `agent-shell--text-change-unsafe-p')
+are skipped; the next one catches up."
   (let ((shell-frames nil)
         (viewport-frames nil))
     (lambda (_heartbeat status)
       (when-let* (((buffer-live-p shell-buffer))
+                  ((not (and (eq status 'busy)
+                             (agent-shell--text-change-unsafe-p))))
                   (frames (with-current-buffer shell-buffer
                             (list (agent-shell--busy-indicator-frame)
                                   (agent-shell-chat--busy-frame)
@@ -12402,12 +12489,17 @@ For example:
 
 (defun agent-shell--realign-rendered (buffer)
   "Re-align BUFFER's window-relative markdown: tables and images.
-Deferred worker for `agent-shell--realign-on-change'."
+Deferred worker for `agent-shell--realign-on-change'.  Reschedules
+itself when run mid-redisplay (see `agent-shell--text-change-unsafe-p')."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (setq agent-shell--realign-timer nil)
-      (agent-shell-markdown-rerender-tables)
-      (agent-shell-markdown-rerender-images))))
+      (if (agent-shell--text-change-unsafe-p)
+          (setq agent-shell--realign-timer
+                (run-with-idle-timer 0.15 nil #'agent-shell--realign-rendered
+                                     buffer))
+        (setq agent-shell--realign-timer nil)
+        (agent-shell-markdown-rerender-tables)
+        (agent-shell-markdown-rerender-images)))))
 
 (defun agent-shell--realign-on-change (window)
   "Re-align the window-relative markdown of the buffer shown in WINDOW.

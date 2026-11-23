@@ -964,6 +964,32 @@ block -- covering the dispatch path, not just the helper in isolation."
         (should-not (map-elt state :stream-render-timer))
         (should-not (map-elt state :stream-render-pending))))))
 
+(ert-deftest agent-shell--stream-render-timer-defers-mid-redisplay-test ()
+  "Keep a batch pending when its timer fires mid-redisplay (issue #953)."
+  (with-temp-buffer
+    (let ((agent-shell--stream-render-interval 0.01)
+          (state (agent-shell--make-state :buffer (current-buffer)))
+          (rendered nil)
+          (unsafe t))
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (push (plist-get args :body) rendered)))
+                ((symbol-function 'agent-shell--text-change-unsafe-p)
+                 (lambda () unsafe)))
+        (agent-shell--update-streamed-fragment :state state :block-id "a" :body "tail")
+        (let ((first-timer (map-elt state :stream-render-timer)))
+          (with-timeout (2 (ert-fail "Timer never fired"))
+            (while (eq first-timer (map-elt state :stream-render-timer))
+              (accept-process-output nil 0.005))))
+        (should-not rendered)
+        (should (map-elt state :stream-render-timer))
+        (should (map-elt state :stream-render-pending))
+        (setq unsafe nil)
+        (with-timeout (2 (ert-fail "Rearmed timer never flushed the batch"))
+          (while (not rendered)
+            (accept-process-output nil 0.005)))
+        (should (equal rendered '("tail")))
+        (should-not (map-elt state :stream-render-timer))))))
+
 (ert-deftest agent-shell--stream-render-flush-without-pending-is-noop-test ()
   "Flushing with nothing pending renders nothing."
   (with-temp-buffer
@@ -4830,6 +4856,52 @@ A failed load stays on the fork."
     (let ((agent-shell-session-choices-function (lambda (_candidates) '(("Bogus" . :bogus)))))
       (should-error (agent-shell--apply-session-choices choices) :type 'user-error))))
 
+(ert-deftest agent-shell--filter-notice-test ()
+  "Test `agent-shell--filter-notice'."
+  ;; nil displays notices unchanged, ending in a newline.
+  (let ((agent-shell-notice-filter-function nil))
+    (should (equal (agent-shell--filter-notice
+                    :text "[idle-compaction] disarmed: prompt\n")
+                   "[idle-compaction] disarmed: prompt\n"))
+    (should (equal (agent-shell--filter-notice :text "Rate limited")
+                   "Rate limited\n")))
+  ;; The filter sees the text without its trailing newline.
+  (let* ((seen nil)
+         (agent-shell-notice-filter-function
+          (lambda (notice)
+            (setq seen (map-elt notice :text)))))
+    (agent-shell--filter-notice :text "[idle-compaction] armed\n")
+    (should (equal seen "[idle-compaction] armed")))
+  ;; Returning nil drops the notice.
+  (let ((agent-shell-notice-filter-function
+         (lambda (notice)
+           (unless (string-prefix-p "[idle-compaction]" (map-elt notice :text))
+             (map-elt notice :text)))))
+    (should-not (agent-shell--filter-notice
+                 :text "[idle-compaction] disarmed: prompt\n"))
+    (should (equal (agent-shell--filter-notice :text "Rate limited\n")
+                   "Rate limited\n")))
+  ;; Returning a string transforms the notice.
+  (let ((agent-shell-notice-filter-function
+         (lambda (notice)
+           (upcase (map-elt notice :text)))))
+    (should (equal (agent-shell--filter-notice
+                    :text "[idle-compaction] disarmed: prompt\n")
+                   "[IDLE-COMPACTION] DISARMED: PROMPT\n")))
+  ;; Returning a non-string displays the notice unfiltered.
+  (let ((agent-shell-notice-filter-function (lambda (_notice) 'nope))
+        (inhibit-message t))
+    (should (equal (agent-shell--filter-notice
+                    :text "[idle-compaction] disarmed: prompt\n")
+                   "[idle-compaction] disarmed: prompt\n")))
+  ;; A signalling filter displays the notice unfiltered.
+  (let ((agent-shell-notice-filter-function (lambda (_notice) (error "Boom")))
+        (debug-on-error nil)
+        (inhibit-message t))
+    (should (equal (agent-shell--filter-notice
+                    :text "[idle-compaction] disarmed: prompt\n")
+                   "[idle-compaction] disarmed: prompt\n"))))
+
 (ert-deftest agent-shell--prompt-select-session-new-shell-test ()
   "Test `agent-shell--prompt-select-session' returns nil for the new-shell choice."
   (let ((noninteractive nil)
@@ -8193,6 +8265,17 @@ prompt."
             :busy t)
            '(:asked-minibuffer nil :quoted-at-prompt t :ends-after-quote t))))
 
+(ert-deftest agent-shell--block-quote-survives-font-lock-test ()
+  "A quote keeps its face when font-lock fontifies the shell buffer."
+  (with-temp-buffer
+    (setq-local font-lock-defaults '(nil t))
+    (insert (agent-shell--block-quote "quoted"))
+    (font-lock-ensure)
+    (goto-char (point-min))
+    (search-forward "quoted")
+    (should (eq (get-text-property (match-beginning 0) 'font-lock-face)
+                'agent-shell-markdown-blockquote))))
+
 (ert-deftest agent-shell--can-insert-into-prompt-p-test ()
   "Text can go into the prompt unless the shell is busy with none live."
   (should (agent-shell-tests--with-persistent-prompt-shell
@@ -10812,6 +10895,18 @@ at or after point, which puts diagnostics from other lines at point."
       (cl-letf (((symbol-function 'flymake-diagnostics)
                  (lambda (&optional _beg _end) (list diagnostic))))
         (should-not (agent-shell--get-flymake-error-context))))))
+
+(ert-deftest agent-shell-active-message-hide-twice-test ()
+  "Hiding an active message a second time shows nothing."
+  (let ((active-message (agent-shell-active-message-show :text "Loading..."))
+        (messages nil))
+    (agent-shell-active-message-hide :active-message active-message)
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest args)
+                 (when format-string
+                   (push (apply #'format format-string args) messages)))))
+      (agent-shell-active-message-hide :active-message active-message))
+    (should-not messages)))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here
