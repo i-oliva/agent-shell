@@ -1472,7 +1472,6 @@ always go to Evil modes if you need to with ~C-z~).
 |                                                       | agent-shell-elicitation-jump-to-latest-form             | Jump to the top of the latest elicitation form.                                |
 |                                                       | agent-shell-elicitation-next-field                      | Jump to the next elicitation form control.                                     |
 |                                                       | agent-shell-elicitation-previous-field                  | Jump to the previous elicitation form control.                                 |
-|                                                       | agent-shell-elicitation-toggle-preview                  | Open or close the preview of the option at point.                              |
 |                                                       | agent-shell-fork                                        | Fork the current session into a new shell.                                     |
 |                                                       | agent-shell-github-start-copilot                        | Start an interactive GitHub Copilot agent shell.                               |
 |                                                       | agent-shell-google-start-gemini                         | Start an interactive Gemini CLI agent shell.                                   |
@@ -1492,7 +1491,6 @@ always go to Evil modes if you need to with ~C-z~).
 |                                                       | agent-shell-list-edit-dedent-line                       | De-indent the current list item.                                               |
 |                                                       | agent-shell-list-edit-indent-line                       | Indent the current list item.                                                  |
 |                                                       | agent-shell-list-edit-mode                              | Minor mode for editing markdown-style lists.                                   |
-|                                                       | agent-shell-list-edit-newline                           | Insert a newline, continuing the current list item if applicable.              |
 |                                                       | agent-shell-markdown-copy-blockquote-at-point           | Copy the markdown quoted by the blockquote at POS (or point) to the kill ring. |
 |                                                       | agent-shell-markdown-image-scale-decrease               | Narrow the image at point, or every image in the buffer, by one step.          |
 |                                                       | agent-shell-markdown-image-scale-increase               | Widen the image at point, or every image in the buffer, by one step.           |
@@ -1528,6 +1526,7 @@ always go to Evil modes if you need to with ~C-z~).
 | r                                                     | agent-shell-quote-region                                | Quote the active region into the shell's latest prompt.                        |
 |                                                       | agent-shell-qwen-start                                  | Start an interactive Qwen Code CLI agent shell.                                |
 |                                                       | agent-shell-reload                                      | Reload the current session by restarting with the same session ID.             |
+|                                                       | agent-shell-rename-session                              | Rename the current session, prompting for its new title.                       |
 |                                                       | agent-shell-reset-logs                                  | Reset all log buffers.                                                         |
 |                                                       | agent-shell-restart                                     | Clear conversation by restarting the agent shell in the same project.          |
 |                                                       | agent-shell-restore-all-sessions                        | Restore the sessions of shells open when Emacs last exited.                    |

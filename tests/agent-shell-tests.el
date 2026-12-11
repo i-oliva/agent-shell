@@ -634,27 +634,27 @@ image-rendering path as `![alt](uri)'."
            "first\n\nsecond"))
   (should (equal (agent-shell--tool-call-update-output-markdown nil) "")))
 
-(ert-deftest agent-shell--truncate-tool-output-lines-test ()
-  "Keep short lines intact and shorten only long tool output lines."
-  (let* ((long-line (concat (make-string agent-shell--tool-output-max-line-length ?a)
-                            (make-string agent-shell--tool-output-max-line-length ?z)))
-         (omitted (- (length long-line) (* 2 agent-shell--tool-output-truncation-context-length)))
+(ert-deftest agent-shell--truncate-tool-lines-test ()
+  "Keep short lines intact and shorten only long tool call lines."
+  (let* ((long-line (concat (make-string agent-shell--tool-max-line-length ?a)
+                            (make-string agent-shell--tool-max-line-length ?z)))
+         (omitted (- (length long-line) (* 2 agent-shell--tool-truncation-context-length)))
          (output (concat "short\n" long-line "\nlast")))
-    (should (equal (agent-shell--truncate-tool-output-lines output)
+    (should (equal (agent-shell--truncate-tool-lines output)
                    (concat "short\n"
-                           (make-string agent-shell--tool-output-truncation-context-length ?a)
+                           (make-string agent-shell--tool-truncation-context-length ?a)
                            (format " ... [%d characters omitted] ... " omitted)
-                           (make-string agent-shell--tool-output-truncation-context-length ?z)
+                           (make-string agent-shell--tool-truncation-context-length ?z)
                            "\nlast")))
-    (should (equal (agent-shell--truncate-tool-output-lines
-                    (make-string agent-shell--tool-output-max-line-length ?x))
-                   (make-string agent-shell--tool-output-max-line-length ?x)))))
+    (should (equal (agent-shell--truncate-tool-lines
+                    (make-string agent-shell--tool-max-line-length ?x))
+                   (make-string agent-shell--tool-max-line-length ?x)))))
 
-(ert-deftest agent-shell-tool-output-limit-applies-to-chat-and-transcript-test ()
-  "Use the same shortened tool output in the chat and transcript."
-  (let* ((raw (make-string (* 2 agent-shell--tool-output-max-line-length) ?x))
-         (omitted (- (length raw) (* 2 agent-shell--tool-output-truncation-context-length)))
-         (state (agent-shell--make-state))
+(ert-deftest agent-shell-tool-line-limit-applies-to-chat-and-transcript-test ()
+  "Shorten tool inputs and output in both the chat and transcript."
+  (let* ((raw (make-string (* 2 agent-shell--tool-max-line-length) ?x))
+         (omitted (- (length raw) (* 2 agent-shell--tool-truncation-context-length)))
+         (input (concat "input-" raw))
          chat transcript)
     (cl-letf (((symbol-function 'agent-shell--update-fragment)
                (lambda (&rest args) (setq chat (plist-get args :body))))
@@ -667,18 +667,25 @@ image-rendering path as `![alt](uri)'."
               ((symbol-function 'agent-shell--emit-event) #'ignore)
               ((symbol-function 'agent-shell-make-tool-call-label)
                (lambda (&rest _) '((:status . "done") (:title . "tool")))))
-      (agent-shell--on-notification
-       :state state
-       :acp-notification
-       `((method . "session/update")
-         (params (update (sessionUpdate . "tool_call_update")
-                         (toolCallId . "tool-1")
-                         (status . "completed")
-                         (rawOutput (formatted_output . ,raw)))))))
-    (should (string-search (format "[%d characters omitted]" omitted) chat))
-    (should (string-search (format "[%d characters omitted]" omitted) transcript))
-    (should-not (string-search raw chat))
-    (should-not (string-search raw transcript))))
+      (dolist (raw-input (list (list (cons 'command input))
+                              (list (cons 'payload input))))
+        (let ((state (agent-shell--make-state)))
+          (agent-shell--on-notification
+           :state state
+           :acp-notification
+           `((method . "session/update")
+             (params (update (sessionUpdate . "tool_call_update")
+                             (toolCallId . "tool-1")
+                             (title . ,input)
+                             (status . "completed")
+                             (rawInput . ,raw-input)
+                             (rawOutput (formatted_output . ,raw))))))
+          (should (equal (map-nested-elt state '(:tool-calls "tool-1" :raw-input))
+                         raw-input))
+          (dolist (rendered (list chat transcript))
+            (should (string-search (format "[%d characters omitted]" omitted) rendered))
+            (should (string-match-p "input-x+ \\.\\.\\. \\[[0-9]+ characters omitted\\]" rendered))
+            (should-not (string-search raw rendered))))))))
 
 (ert-deftest agent-shell--image-data-to-file-test ()
   "Test `agent-shell--image-data-to-file'.
@@ -3877,7 +3884,7 @@ driven by a single helper on both paths."
                        (headers . []))])))))
 
 (ert-deftest agent-shell--system-prompt-test ()
-  "Per-agent `:system-prompt' wins, and nothing is sent without the capability."
+  "Built-in prompt leads, per-agent `:system-prompt' wins, none without capability."
   (let ((agent-shell-system-prompt "Global prompt."))
     ;; The agent config's prompt wins when present.
     (let ((agent-shell--state
@@ -3886,13 +3893,17 @@ driven by a single helper on both paths."
                            :identifier 'test
                            :system-prompt "Per-agent prompt."))))
       (map-put! agent-shell--state :supports-system-prompt t)
-      (should (equal (agent-shell--system-prompt) "Per-agent prompt.")))
+      (should (equal (agent-shell--system-prompt)
+                     (concat agent-shell-builtin-system-prompt
+                             "\n\nPer-agent prompt."))))
     ;; Falls back to the global variable when the config has no override.
     (let ((agent-shell--state
            (agent-shell--make-state
             :agent-config (agent-shell-make-agent-config :identifier 'test))))
       (map-put! agent-shell--state :supports-system-prompt t)
-      (should (equal (agent-shell--system-prompt) "Global prompt."))
+      (should (equal (agent-shell--system-prompt)
+                     (concat agent-shell-builtin-system-prompt
+                             "\n\nGlobal prompt.")))
       ;; Agents not advertising the capability get no prompt.
       (map-put! agent-shell--state :supports-system-prompt nil)
       (should-not (agent-shell--system-prompt))))
@@ -3900,8 +3911,48 @@ driven by a single helper on both paths."
         (agent-shell--state
          (agent-shell--make-state
           :agent-config (agent-shell-make-agent-config :identifier 'test))))
+    ;; The built-in instructions are sent on their own.
     (map-put! agent-shell--state :supports-system-prompt t)
-    (should-not (agent-shell--system-prompt))))
+    (should (equal (agent-shell--system-prompt)
+                   agent-shell-builtin-system-prompt))
+    ;; Unless they are turned off too, leaving nothing to send.
+    (let ((agent-shell-builtin-system-prompt nil))
+      (should-not (agent-shell--system-prompt))))
+  ;; Turning off the built-in instructions keeps the user's prompt.
+  (let ((agent-shell-builtin-system-prompt nil)
+        (agent-shell-system-prompt "Global prompt.")
+        (agent-shell--state
+         (agent-shell--make-state
+          :agent-config (agent-shell-make-agent-config :identifier 'test))))
+    (map-put! agent-shell--state :supports-system-prompt t)
+    (should (equal (agent-shell--system-prompt) "Global prompt."))))
+
+(ert-deftest agent-shell--ignored-system-prompt-warning-test ()
+  "Warn only about user-configured prompts, naming the one ignored."
+  (let ((agent-shell-builtin-system-prompt "Built-in.")
+        (agent-shell-system-prompt nil)
+        (agent-shell--state
+         (agent-shell--make-state
+          :agent-config (agent-shell-make-agent-config
+                         :identifier 'test
+                         :mode-line-name "Test"))))
+    ;; The built-in prompt alone never warns.
+    (should-not (agent-shell--ignored-system-prompt-warning))
+    (let ((agent-shell-system-prompt "Global prompt."))
+      (should (equal (agent-shell--ignored-system-prompt-warning)
+                     "Test does not support system prompts, ignoring `agent-shell-system-prompt'"))
+      ;; Agents supporting system prompts don't warn.
+      (map-put! agent-shell--state :supports-system-prompt t)
+      (should-not (agent-shell--ignored-system-prompt-warning))))
+  (let ((agent-shell-system-prompt "Global prompt.")
+        (agent-shell--state
+         (agent-shell--make-state
+          :agent-config (agent-shell-make-agent-config
+                         :identifier 'test
+                         :mode-line-name "Test"
+                         :system-prompt "Per-agent prompt."))))
+    (should (equal (agent-shell--ignored-system-prompt-warning)
+                   "Test does not support system prompts, ignoring its agent config's :system-prompt"))))
 
 (ert-deftest agent-shell--initiate-new-session-sends-system-prompt-test ()
   "Send the configured system prompt with session/new."
@@ -3924,9 +3975,10 @@ driven by a single helper on both paths."
         (agent-shell--initiate-new-session :shell-buffer (current-buffer)
                                            :on-session-init #'ignore))
       (should (equal (map-nested-elt request '(:params systemPrompt))
-                     '((mode . "append")
+                     `((mode . "append")
                        (content . [((type . "text")
-                                    (text . "Keep answers short."))])))))))
+                                    (text . ,(concat agent-shell-builtin-system-prompt
+                                                     "\n\nKeep answers short.")))])))))))
 
 (ert-deftest agent-shell--completion-bounds-test ()
   "Test `agent-shell--completion-bounds' function."
@@ -6169,6 +6221,46 @@ ran in, and :inserted, the shell buffer the image was inserted into."
                     (lambda () (agent-shell-send-clipboard-image pick-shell)))))
       (should (eq (map-elt buffers :dot-subdir) (map-elt buffers :shell)))
       (should (eq (map-elt buffers :inserted) (map-elt buffers :shell))))))
+
+(ert-deftest agent-shell-copy-dwim-copies-element-or-region-test ()
+  (with-temp-buffer
+    (insert "| A | B |
+|---|---|
+| 1 | [docs](https://example.com) |
+
+> quoted
+
+plain text
+")
+    (agent-shell-markdown-replace-markup)
+    (let ((kill-ring nil)
+          (messages nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format-string &rest args)
+                   (push (apply #'format format-string args) messages))))
+        (goto-char (point-min))
+        (search-forward "1")
+        (agent-shell-copy-dwim)
+        (should (equal (current-kill 0) "1"))
+        (should (equal (car messages) "Table cell copied"))
+        ;; A link inside a cell copies its URL rather than the cell.
+        (search-forward "docs")
+        (backward-char)
+        (agent-shell-copy-dwim)
+        (should (equal (current-kill 0) "https://example.com"))
+        (should (equal (car messages) "Link copied: https://example.com"))
+        (search-forward "quoted")
+        (agent-shell-copy-dwim)
+        (should (equal (current-kill 0) "quoted"))
+        (should (equal (car messages) "Blockquote copied")))
+      ;; An active region wins over the element at point.
+      (let ((transient-mark-mode t))
+        (goto-char (point-min))
+        (search-forward "plain")
+        (set-mark (match-beginning 0))
+        (activate-mark)
+        (agent-shell-copy-dwim)
+        (should (equal (current-kill 0) "plain"))))))
 
 (ert-deftest agent-shell-yank-dwim-resolves-directory-in-shell-test ()
   "Yanking an image from a viewport uses its shell's image directory."
@@ -9950,6 +10042,79 @@ busy state, decides it."
             :busy t)
            '(:empty-input t :after-typing t :in-output nil))))
 
+(ert-deftest agent-shell--continue-list-item-at-prompt-test ()
+  "Typed newlines, TAB and S-TAB edit a list at the live prompt.
+
+The first item shares its line with the prompt, so it is only
+recognized once editing is narrowed to the prompt's input.  S-RET runs
+`newline' and C-j `electric-newline-and-maybe-indent', and both
+continue the list through `post-self-insert-hook'."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (add-hook 'post-self-insert-hook
+                        #'agent-shell--continue-list-item nil t)
+              (let ((input-start (marker-position (cdr comint-last-prompt))))
+                (insert "- first")
+                (call-interactively #'newline)
+                (insert "second")
+                (agent-shell-next-item)
+                (list :indented (buffer-substring-no-properties
+                                 input-start (point-max))
+                      :dedented (progn
+                                  (agent-shell-previous-item)
+                                  (buffer-substring-no-properties
+                                   input-start (point-max)))
+                      :numbered (progn
+                                  (delete-region input-start (point-max))
+                                  (insert "1. step")
+                                  (call-interactively
+                                   #'electric-newline-and-maybe-indent)
+                                  (buffer-substring-no-properties
+                                   input-start (point-max)))
+                      :ended (progn
+                               (call-interactively #'newline)
+                               (buffer-substring-no-properties
+                                input-start (point-max)))))))
+           '(:indented "- first\n  - second"
+             :dedented "- first\n- second"
+             :numbered "1. step\n2. "
+             :ended "1. step\n\n"))))
+
+(ert-deftest agent-shell--list-item-at-prompt-types-bound-characters-test ()
+  "Typing `n' or `p' on a list item at the live prompt inserts them.
+
+Both are bound to item navigation, which indents or de-indents a list
+item at the prompt, but only for TAB and S-TAB."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((input-start (marker-position (cdr comint-last-prompt))))
+                (insert "  - this is a test")
+                (dolist (command '((?n . agent-shell-next-item)
+                                   (?p . agent-shell-previous-item)))
+                  (let ((last-command-event (car command))
+                        (this-command (cdr command)))
+                    (cl-letf (((symbol-function 'this-command-keys-vector)
+                               (lambda () (vector (car command))))
+                              ((symbol-function 'key-binding)
+                               (lambda (&rest _) (cdr command))))
+                      (call-interactively (cdr command)))))
+                (buffer-substring-no-properties input-start (point-max)))))
+           "  - this is a testnp")))
+
+(ert-deftest agent-shell--continue-list-item-ignores-inserted-text-test ()
+  "Pasted or programmatic newlines don't add list markers."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (add-hook 'post-self-insert-hook
+                        #'agent-shell--continue-list-item nil t)
+              (let ((input-start (marker-position (cdr comint-last-prompt))))
+                (insert "- first\n")
+                (buffer-substring-no-properties input-start (point-max)))))
+           "- first\n")))
+
 (ert-deftest agent-shell--point-in-live-input-p-stale-prompt-test ()
   "A prompt with output streaming below it is not somewhere to type.
 
@@ -11857,6 +12022,63 @@ launch cookie, even nil, skips the maker."
     (dolist (buffer (buffer-list))
       (when (string-prefix-p " *test-new-shell*" (buffer-name buffer))
         (kill-buffer buffer)))))
+
+(ert-deftest agent-shell-rename-session-sends-set-title-test ()
+  "Test that renaming sends `session/set_title' and keeps the agent's title.
+
+Agents may normalize the requested title, so the stored one wins."
+  (let ((shell (agent-shell-tests--make-started-shell "rename-shell" "/"))
+        (sent-request nil)
+        (titles nil))
+    (unwind-protect
+        (with-current-buffer shell
+          (map-put! agent-shell--state :supports-session-set-title t)
+          (map-put! (map-elt agent-shell--state :session) :id "session")
+          (map-put! agent-shell--state :event-subscriptions
+                    (list (list (cons :id "test")
+                                (cons :event 'session-title-changed)
+                                (cons :on-event (lambda (event)
+                                                  (push (map-nested-elt event '(:data :title))
+                                                        titles))))))
+          (cl-letf (((symbol-function 'agent-shell--current-shell)
+                     (lambda () shell))
+                    ((symbol-function 'agent-shell--state)
+                     (lambda () agent-shell--state))
+                    ((symbol-function 'read-string)
+                     (lambda (&rest _) "  Investigate OAuth  "))
+                    ((symbol-function 'acp-send-request)
+                     (lambda (&rest args)
+                       (setq sent-request (plist-get args :request))
+                       (funcall (plist-get args :on-success)
+                                '((title . "Investigate OAuth"))))))
+            (agent-shell-rename-session))
+          (should (equal (map-elt sent-request :method) "session/set_title"))
+          (should (equal (map-elt sent-request :params)
+                         '((sessionId . "session")
+                           (title . "  Investigate OAuth  "))))
+          (should (equal (map-nested-elt agent-shell--state '(:session :title))
+                         "Investigate OAuth"))
+          (should (equal titles '("Investigate OAuth"))))
+      (kill-buffer shell))))
+
+(ert-deftest agent-shell-rename-session-requires-capability-test ()
+  "Test that renaming refuses agents without the `title' capability.
+
+ACP forbids sending `session/set_title' unless the agent advertises it."
+  (let ((shell (agent-shell-tests--make-started-shell "rename-shell" "/"))
+        (sent nil))
+    (unwind-protect
+        (with-current-buffer shell
+          (map-put! (map-elt agent-shell--state :session) :id "session")
+          (cl-letf (((symbol-function 'agent-shell--current-shell)
+                     (lambda () shell))
+                    ((symbol-function 'read-string)
+                     (lambda (&rest _) "Title"))
+                    ((symbol-function 'acp-send-request)
+                     (lambda (&rest _) (setq sent t))))
+            (should-error (agent-shell-rename-session) :type 'user-error))
+          (should-not sent))
+      (kill-buffer shell))))
 
 (ert-deftest agent-shell--shell-buffer-returns-project-shell-test ()
   "Test that finding an open project shell resolves the CWD only once.

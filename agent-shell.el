@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 1.0.1
+;; Version: 1.0.4
 ;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.20.1"))
 
-(defconst agent-shell--version "1.0.1")
+(defconst agent-shell--version "1.0.4")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -86,6 +86,7 @@
 (require 'agent-shell-google)
 (require 'agent-shell-goose)
 (require 'agent-shell-heartbeat)
+(require 'agent-shell-list-edit)
 (require 'agent-shell-active-message)
 (require 'agent-shell-hermes)
 (require 'agent-shell-junie)
@@ -1336,6 +1337,21 @@ configured to merely preselect (see `agent-shell-preferred-agent-config')."
   (pcase (agent-shell--preferred-config-and-mode)
     (`(,config . nil) config)))
 
+(defvar agent-shell-builtin-system-prompt
+  "Also put paths to files worth opening (images, PDFs, documents,
+files you changed) alone on their own line, absolute or ~/, with no
+backticks, bullets or punctuation. The client renders them as
+previews or links."
+  "Instructions agent-shell appends to the agent's system prompt.
+
+Asks the agent to put file paths on their own line, so agent-shell can
+render them as previews or links.  Sent ahead of
+`agent-shell-system-prompt' to agents advertising the `systemPrompt'
+session capability.  It adds to every session's token usage, so set it
+to nil to leave it out:
+
+  (setq agent-shell-builtin-system-prompt nil)")
+
 (defcustom agent-shell-system-prompt nil
   "Instructions appended to the agent's default system prompt.
 
@@ -1344,6 +1360,7 @@ advertising the `systemPrompt' session capability.  For example:
 
   (setq agent-shell-system-prompt \"Keep answers short.\")
 
+Added after `agent-shell-builtin-system-prompt'.
 An agent config's `:system-prompt' takes precedence over this value."
   :type '(choice (const :tag "None" nil)
                  string)
@@ -1466,6 +1483,7 @@ through to `acp-make-client')."
         (cons :supports-session-load nil)
         (cons :supports-session-resume nil)
         (cons :supports-session-fork nil)
+        (cons :supports-session-set-title nil)
         (cons :supports-system-prompt nil)
         (cons :supports-steering nil)
         (cons :resume-session-id nil)
@@ -1948,6 +1966,43 @@ Works from both shell and viewport buffers."
           (agent-shell-viewport--show-buffer
            :shell-buffer new-shell-buffer)
         (agent-shell--display-buffer new-shell-buffer)))))
+
+(defun agent-shell-rename-session ()
+  "Rename the current session, prompting for its new title.
+
+The agent stores the title with the session, so it shows up wherever
+the session is listed.  Requires an agent advertising the
+`sessionCapabilities.title' capability.
+
+Works from both shell and viewport buffers."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode
+                  agent-shell-viewport-edit-mode))
+  (interactive)
+  (with-current-buffer (or (agent-shell--current-shell)
+                           (user-error "Not in a shell or viewport buffer"))
+    (unless (map-nested-elt agent-shell--state '(:session :id))
+      (user-error "No active session to rename"))
+    (unless (map-elt agent-shell--state :supports-session-set-title)
+      (user-error "Agent does not support renaming sessions"))
+    (let ((title (read-string "Rename session: "
+                              (map-nested-elt agent-shell--state '(:session :title)))))
+      (when (string-blank-p title)
+        (user-error "Session title must not be empty"))
+      (agent-shell--send-request
+       :state agent-shell--state
+       :client (map-elt agent-shell--state :client)
+       :request (acp-make-session-set-title-request
+                 :session-id (map-nested-elt agent-shell--state '(:session :id))
+                 :title title)
+       :on-success (lambda (acp-response)
+                     (agent-shell--set-session-title
+                      (or (map-elt acp-response 'title) title))
+                     (message "Renamed session: %s"
+                              (map-nested-elt agent-shell--state '(:session :title))))
+       :on-failure (lambda (acp-error _raw-message)
+                     (message "Could not rename session: %s"
+                              (or (map-elt acp-error 'message) acp-error)))))))
 
 ;;;###autoload
 (defun agent-shell-resume-session (session-id)
@@ -2681,22 +2736,55 @@ behind.  Signals a `user-error' when point is not on a link."
   (if-let* ((url (agent-shell-markdown-link-url-at-point pos)))
       (progn
         (kill-new url)
-        (message "Copied URL: %s" url))
+        (message "Link copied: %s" url))
     (user-error "No link at point")))
 
 (defun agent-shell-copy-source-block-at-point (&optional pos)
   "Copy the rendered fenced code block body at POS (or point) to the kill ring.
 
-Copies the code without its fences or language label.  Signals a
-`user-error' when point is not on a rendered code block body."
+Copies the code without its fences or language label, from anywhere in
+the block, its label and padding included.  Signals a `user-error' when
+point is not on a rendered code block."
   (declare (modes agent-shell-mode
                   agent-shell-viewport-view-mode))
   (interactive)
   (if-let* ((body (agent-shell-markdown-source-block-at-point pos)))
       (progn
         (kill-new body)
-        (message "Copied code block"))
+        (message "Code block copied"))
     (user-error "No code block at point")))
+
+(defun agent-shell-copy-dwim ()
+  "Copy the region, or the rendered markdown element at point.
+
+With an active region, runs `kill-ring-save'.  Otherwise copies the
+innermost element at point, checked in this order:
+
+  - Link: see `agent-shell-copy-link-url-at-point'.
+  - Table cell: see `agent-shell-markdown-copy-table-cell-at-point'.
+  - Code block body: see `agent-shell-copy-source-block-at-point'.
+  - Blockquote: see `agent-shell-markdown-copy-blockquote-at-point'.
+
+Falls back to `kill-ring-save' when point is on none of them.
+
+For example, with point on \"docs\" in a table cell rendered from
+\"[docs](https://example.com)\", copies \"https://example.com\"."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
+  (interactive)
+  (cond
+   ((region-active-p)
+    (call-interactively #'kill-ring-save))
+   ((agent-shell-markdown-link-url-at-point)
+    (agent-shell-copy-link-url-at-point))
+   ((agent-shell-markdown-table-cell-at-point)
+    (agent-shell-markdown-copy-table-cell-at-point))
+   ((agent-shell-markdown-source-block-at-point)
+    (agent-shell-copy-source-block-at-point))
+   ((agent-shell-markdown-blockquote-at-point)
+    (agent-shell-markdown-copy-blockquote-at-point))
+   (t
+    (call-interactively #'kill-ring-save))))
 
 (cl-defun agent-shell--permission-pending-p (&key shell-buffer tool-call-id)
   "Return non-nil if a permission request is pending.
@@ -2929,6 +3017,7 @@ mouse selection or a kill where mark > point) is normalized."
   "C-c C-o" #'agent-shell-other-buffer
   "C-c C-s" #'agent-shell-set-session-config-option
   "<remap> <yank>" #'agent-shell-yank-dwim
+  "<remap> <kill-ring-save>" #'agent-shell-copy-dwim
   "<remap> <comint-send-input>" #'agent-shell-submit
   ;; No equivalent in comint, bind explicitly.
   "M-RET" #'agent-shell-submit-override
@@ -3975,7 +4064,7 @@ Clears STATE's `:expanded-activity-group'."
                             (map-nested-elt acp-notification '(params update)))
                            "\n\n"))
                   (diff-text (agent-shell--format-diffs-as-text diffs))
-                  (body-text (agent-shell--truncate-tool-output-lines
+                  (body-text (agent-shell--truncate-tool-lines
                               (if diff-text
                                   (concat output "\n\n" diff-text)
                                 output)))
@@ -4016,7 +4105,9 @@ Clears STATE's `:expanded-activity-group'."
                     ;; Prepend fenced command to body for Bash-like
                     ;; tools.
                     (command-block (when saved-command
-                                     (concat "```console\n" saved-command "\n```")))
+                                     (concat "```console\n"
+                                             (agent-shell--truncate-tool-lines saved-command)
+                                             "\n```")))
                     ;; For tools without a `command' parameter such
                     ;; as MCP tools, render the input parameters
                     ;; above the body so the user can inspect
@@ -4034,7 +4125,8 @@ Clears STATE's `:expanded-activity-group'."
                                             (not saved-command)
                                             (not (agent-shell-elicitation--questionnaire-p
                                                   saved-input)))
-                                   (agent-shell--format-tool-call-input saved-input))))
+                                   (agent-shell--truncate-tool-lines
+                                    (agent-shell--format-tool-call-input saved-input)))))
                (agent-shell--update-fragment
                 :state state
                 :block-id (map-nested-elt acp-notification '(params update toolCallId))
@@ -5698,6 +5790,7 @@ variable (see makunbound)"))
       (add-hook 'agent-shell-ui-post-expand-fragment-at-point-hook
                 #'agent-shell--render-markdown nil t)
       (agent-shell-completion--setup)
+      (add-hook 'post-self-insert-hook #'agent-shell--continue-list-item nil t)
       (agent-shell--enable-dnd)
       (yank-media-handler "image/.*" #'agent-shell--yank-media-image)
       (agent-shell--setup-modeline)
@@ -6355,13 +6448,20 @@ table is many items to walk, and outside one there's nothing to leave,
 so the prefix does nothing there: a table is always entered
 deliberately, on its first cell.
 
-If point is at the input prompt and a character key was pressed,
-insert the character instead."
+If TAB is pressed on a list item in the input prompt, indent it
+instead (see `agent-shell-list-edit-indent-line').  If point is
+otherwise at the input prompt and a character key was pressed, insert
+the character instead."
   (declare (modes agent-shell-mode))
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-mode)
     (error "Not in a shell"))
   (cond
+   ((and (agent-shell--editing-list-at-prompt-p)
+         (agent-shell--with-live-input-narrowed
+           (agent-shell-list-edit--at-item)))
+    (agent-shell--with-live-input-narrowed
+      (agent-shell-list-edit-indent-line)))
    ;; Check if at prompt and inserting a character
    ;; (Ignore special keys like TAB/Shift-TAB).
    ((agent-shell--typing-at-prompt-p)
@@ -6428,13 +6528,22 @@ there leaves it for the item above it.
 With prefix LEAVE-TABLE, carry on from the start of the table point is
 in, as `agent-shell-next-item' does from its end.
 
-If point is at the input prompt and a character key was pressed,
-insert the character instead."
+If S-TAB is pressed on an indented list item in the input prompt,
+de-indent it instead (see `agent-shell-list-edit-dedent-line').  If
+point is otherwise at the input prompt and a character key was
+pressed, insert the character instead."
   (declare (modes agent-shell-mode))
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-mode)
     (error "Not in a shell"))
   (cond
+   ((and (agent-shell--editing-list-at-prompt-p)
+         (not (string-empty-p
+               (map-elt (agent-shell--with-live-input-narrowed
+                          (agent-shell-list-edit--at-item))
+                        :indent ""))))
+    (agent-shell--with-live-input-narrowed
+      (agent-shell-list-edit-dedent-line)))
    ;; Check if at prompt and inserting a character
    ;; (Ignore special keys like TAB/Shift-TAB).
    ((agent-shell--typing-at-prompt-p)
@@ -7900,15 +8009,16 @@ Must provide ON-INITIATED (lambda ())."
                                (and (listp acp-session-capabilities)
                                     (assq 'fork acp-session-capabilities)
                                     t))
+                     (map-put! agent-shell--state :supports-session-set-title
+                               (and (listp acp-session-capabilities)
+                                    (assq 'title acp-session-capabilities)
+                                    t))
                      (map-put! agent-shell--state :supports-system-prompt
                                (and (listp acp-session-capabilities)
                                     (assq 'systemPrompt acp-session-capabilities)
                                     t)))
-                   (when (and (not (map-elt agent-shell--state :supports-system-prompt))
-                              (or (map-nested-elt agent-shell--state '(:agent-config :system-prompt))
-                                  agent-shell-system-prompt))
-                     (message "%s does not support system prompts, ignoring the configured one"
-                              (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))))
+                   (when-let* ((warning (agent-shell--ignored-system-prompt-warning)))
+                     (message "%s" warning))
                    ;; Save prompt capabilities from agent, converting to internal symbols
                    (when-let* ((prompt-capabilities
                                 (map-nested-elt acp-response '(agentCapabilities promptCapabilities))))
@@ -9542,12 +9652,40 @@ The agent config's `:mcp-servers' take precedence over the global
 (defun agent-shell--system-prompt ()
   "Return the system prompt string to send with session requests, or nil.
 
-The agent config's `:system-prompt' takes precedence over the global
-`agent-shell-system-prompt'.  Return nil if the agent does not
-advertise the `systemPrompt' session capability."
-  (when (map-elt agent-shell--state :supports-system-prompt)
-    (or (map-nested-elt agent-shell--state '(:agent-config :system-prompt))
-        agent-shell-system-prompt)))
+That is `agent-shell-builtin-system-prompt', followed by the agent
+config's `:system-prompt' or else the global `agent-shell-system-prompt'.
+Return nil if the agent does not advertise the `systemPrompt' session
+capability, or if all of these are nil.
+
+For example, with the built-in prompt \"A\" and
+`agent-shell-system-prompt' \"B\", this returns \"A\\n\\nB\"."
+  (when-let* (((map-elt agent-shell--state :supports-system-prompt))
+              (prompts (seq-remove #'null
+                                   (list agent-shell-builtin-system-prompt
+                                         (or (map-nested-elt agent-shell--state '(:agent-config :system-prompt))
+                                             agent-shell-system-prompt)))))
+    (string-join prompts "\n\n")))
+
+(defun agent-shell--ignored-system-prompt-warning ()
+  "Return a warning naming the user's system prompt the agent ignores, or nil.
+
+Only prompts the user configured count, not
+`agent-shell-builtin-system-prompt'.  Return nil if the agent
+advertises the `systemPrompt' session capability or no prompt is
+configured.
+
+For example, for an agent named \"Gemini\" lacking the capability, with
+`agent-shell-system-prompt' set, this returns \"Gemini does not support
+system prompts, ignoring `agent-shell-system-prompt'\"."
+  (when-let* (((not (map-elt agent-shell--state :supports-system-prompt)))
+              (ignored (cond
+                        ((map-nested-elt agent-shell--state '(:agent-config :system-prompt))
+                         "its agent config's :system-prompt")
+                        (agent-shell-system-prompt
+                         "`agent-shell-system-prompt'"))))
+    (format "%s does not support system prompts, ignoring %s"
+            (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))
+            ignored)))
 
 (cl-defun agent-shell--filter-notice (&key text)
   "Return notice TEXT as `agent-shell-notice-filter-function' displays it.
@@ -9814,32 +9952,32 @@ Example:
               ((seq-contains-p image-file-name-extensions extension)))
     (agent-shell--data-to-cache-file data extension)))
 
-(defconst agent-shell--tool-output-max-line-length 32768
-  "Maximum number of characters in a displayed tool output line.
+(defconst agent-shell--tool-max-line-length 32768
+  "Maximum number of characters in a displayed tool call line.
 
 Longer lines make redisplay and vertical motion crawl (see
 https://github.com/xenodium/agent-shell/issues/839).")
 
-(defconst agent-shell--tool-output-truncation-context-length 200
-  "Number of characters kept at each end of a truncated tool output line.")
+(defconst agent-shell--tool-truncation-context-length 200
+  "Number of characters kept at each end of a truncated tool call line.")
 
-(defun agent-shell--truncate-tool-output-lines (output)
-  "Shorten long lines in tool OUTPUT while preserving line breaks.
+(defun agent-shell--truncate-tool-lines (text)
+  "Shorten long lines in tool call TEXT while preserving line breaks.
 
-Lines longer than `agent-shell--tool-output-max-line-length' keep
-`agent-shell--tool-output-truncation-context-length' characters at each
+Lines longer than `agent-shell--tool-max-line-length' keep
+`agent-shell--tool-truncation-context-length' characters at each
 end, with an omitted-character count between them.  For example, a
 33000-character line reports that 32600 characters were omitted."
-  (if (<= (length output) agent-shell--tool-output-max-line-length)
-      output
+  (if (<= (length text) agent-shell--tool-max-line-length)
+      text
     (mapconcat (lambda (line)
-                 (if (<= (length line) agent-shell--tool-output-max-line-length)
+                 (if (<= (length line) agent-shell--tool-max-line-length)
                      line
                    (format "%s ... [%d characters omitted] ... %s"
-                           (substring line 0 agent-shell--tool-output-truncation-context-length)
-                           (- (length line) (* 2 agent-shell--tool-output-truncation-context-length))
-                           (substring line (- agent-shell--tool-output-truncation-context-length)))))
-               (split-string output "\n")
+                           (substring line 0 agent-shell--tool-truncation-context-length)
+                           (- (length line) (* 2 agent-shell--tool-truncation-context-length))
+                           (substring line (- agent-shell--tool-truncation-context-length)))))
+               (split-string text "\n")
                "\n")))
 
 (defun agent-shell--tool-call-update-output-markdown (acp-update)
@@ -12897,17 +13035,19 @@ Includes STATUS, TITLE, KIND, DESCRIPTION, COMMAND, PARAMETERS, and OUTPUT."
   (let* ((trimmed (string-trim output))
          (fence (make-string (max 3 (1+ (agent-shell--longest-backtick-run trimmed))) ?`)))
     (concat
-     (format "\n\n### Tool Call [%s]: %s\n"
-             (or status "no status") (or title ""))
-     (when kind
-       (format "\n**Tool:** %s" kind))
-     (format "\n**Timestamp:** %s" (format-time-string "%F %T"))
-     (when description
-       (format "\n**Description:** %s" description))
-     (when command
-       (format "\n**Command:** %s" command))
-     (when parameters
-       (format "\n**Parameters:**\n%s" parameters))
+     (agent-shell--truncate-tool-lines
+      (concat
+       (format "\n\n### Tool Call [%s]: %s\n"
+               (or status "no status") (or title ""))
+       (when kind
+         (format "\n**Tool:** %s" kind))
+       (format "\n**Timestamp:** %s" (format-time-string "%F %T"))
+       (when description
+         (format "\n**Description:** %s" description))
+       (when command
+         (format "\n**Command:** %s" command))
+       (when parameters
+         (format "\n**Parameters:**\n%s" parameters))))
      "\n\n"
      fence
      "\n"
@@ -13010,6 +13150,18 @@ answers nil regardless."
        (> (length (this-command-keys-vector)) 0)
        ;; Ensure invoked using a key binding.
        (eq (key-binding (this-command-keys-vector)) this-command)))
+
+(defun agent-shell--editing-list-at-prompt-p ()
+  "Return non-nil when a list at the live prompt should be edited.
+
+That is, when point is in the live input and the key pressed isn't a
+printable character, so a bound character still reaches the buffer.
+
+For example, TAB or S-TAB at the prompt answers t, but `n' or `p'
+answers nil, as those are typed (see `agent-shell--typing-at-prompt-p')."
+  (and (agent-shell--point-in-live-input-p)
+       (not (and (characterp last-command-event)
+                 (aref printable-chars last-command-event)))))
 
 (defun agent-shell-image-scale-increase ()
   "Widen the image at point, or every image in the buffer, by one step.
