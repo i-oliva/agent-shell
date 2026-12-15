@@ -5643,20 +5643,71 @@ instead."
 (ert-deftest agent-shell--outgoing-request-decorator-reaches-client ()
   "Test that :outgoing-request-decorator from state reaches the ACP client."
   (with-temp-buffer
-    (let* ((my-decorator (lambda (request) request))
-           (agent-shell--state (agent-shell--make-state
-                                :agent-config nil
-                                :buffer (current-buffer)
-                                :client-maker (lambda (_buffer)
-                                                (agent-shell--make-acp-client
-                                                 :command "cat"
-                                                 :context-buffer (current-buffer)))
-                                :outgoing-request-decorator my-decorator)))
+    (let ((agent-shell--state (agent-shell--make-state
+                               :agent-config nil
+                               :buffer (current-buffer)
+                               :client-maker (lambda (_buffer)
+                                               (agent-shell--make-acp-client
+                                                :command "cat"
+                                                :context-buffer (current-buffer)))
+                               :outgoing-request-decorator (lambda (acp-request)
+                                                             (cons '(:decorated . t) acp-request)))))
       ;; setq-local needed for buffer-local-value in agent-shell--make-acp-client
       (setq-local agent-shell--state agent-shell--state)
       (let ((client (funcall (map-elt agent-shell--state :client-maker)
                              (current-buffer))))
-        (should (eq (map-elt client :outgoing-request-decorator) my-decorator))))))
+        (should (equal (funcall (map-elt client :outgoing-request-decorator)
+                                '((:method . "initialize")))
+                       '((:decorated . t) (:method . "initialize"))))))))
+
+(ert-deftest agent-shell--decorate-outgoing-request-test ()
+  "Test hook decorators run in order, then the shell's decorator last.
+A decorator returning nil or erroring leaves the request unchanged."
+  (with-temp-buffer
+    (let ((calls nil)
+          (agent-shell-outgoing-request-decorator-functions nil))
+      (setq-local agent-shell--state
+                  (agent-shell--make-state
+                   :agent-config nil
+                   :buffer (current-buffer)
+                   :outgoing-request-decorator
+                   (lambda (acp-request)
+                     (push 'single calls)
+                     (should (map-elt acp-request :first))
+                     (cons '(:single . t) acp-request))))
+      (add-hook 'agent-shell-outgoing-request-decorator-functions
+                (lambda (args)
+                  (push 'first calls)
+                  (should (eq (map-elt args :state) agent-shell--state))
+                  (cons '(:first . t) (map-elt args :acp-request))))
+      (add-hook 'agent-shell-outgoing-request-decorator-functions
+                (lambda (_args)
+                  (push 'nil-returning calls)
+                  nil)
+                90)
+      ;; Buffer-local, with t running the global ones too.
+      (add-hook 'agent-shell-outgoing-request-decorator-functions
+                (lambda (_args)
+                  (push 'erroring calls)
+                  (error "Broken decorator"))
+                95 t)
+      (let ((inhibit-message t))
+        (should (equal (agent-shell--decorate-outgoing-request
+                        :shell-buffer (current-buffer)
+                        :acp-request '((:method . "initialize")))
+                       '((:single . t) (:first . t) (:method . "initialize")))))
+      (should (equal (reverse calls) '(first nil-returning erroring single))))))
+
+(ert-deftest agent-shell--decorate-outgoing-request-dead-buffer-test ()
+  "Test a killed shell buffer leaves the request undecorated."
+  (let ((buffer (generate-new-buffer " *dead-shell*"))
+        (agent-shell-outgoing-request-decorator-functions
+         (list (lambda (_args) '((:method . "decorated"))))))
+    (kill-buffer buffer)
+    (should (equal (agent-shell--decorate-outgoing-request
+                    :shell-buffer buffer
+                    :acp-request '((:method . "initialize")))
+                   '((:method . "initialize"))))))
 
 (ert-deftest agent-shell--outgoing-request-decorator-modifies-request ()
   "Test that :outgoing-request-decorator modifies the sent request."
@@ -8703,9 +8754,9 @@ A handled notification skips core but still records activity."
                         (push 'adapter calls)
                         (cons '(adapted . t) (plist-get args :acp-notification)))
                       :notification-handler
-                      (lambda (event)
-                        (setq handler-state (map-elt event :state))
-                        (should (map-nested-elt event '(:acp-notification adapted)))
+                      (lambda (args)
+                        (setq handler-state (map-elt args :state))
+                        (should (map-nested-elt args '(:acp-notification adapted)))
                         (push 'handler calls)
                         handled)))))
         (map-put! state :client (acp-make-client
@@ -8725,6 +8776,81 @@ A handled notification skips core but still records activity."
                        (if handled
                            '(adapter handler)
                          '(adapter handler core))))))))
+
+(ert-deftest agent-shell--subscribe-to-client-events-incoming-notification-functions-test ()
+  "Test claiming hooks run after the adapter, before the provider handler.
+A claim skips the provider handler and core but still records activity."
+  (dolist (claimed '(nil t))
+    (with-temp-buffer
+      (let* ((calls nil)
+             (hook-state nil)
+             (agent-shell-incoming-notification-functions
+              (list (lambda (args)
+                      (setq hook-state (map-elt args :state))
+                      (should (map-nested-elt args '(:acp-notification adapted)))
+                      (push 'hook calls)
+                      claimed)))
+             (state (agent-shell--make-state
+                     :buffer (current-buffer)
+                     :agent-config
+                     (agent-shell-make-agent-config
+                      :identifier 'test
+                      :notification-adapter
+                      (lambda (&rest args)
+                        (push 'adapter calls)
+                        (cons '(adapted . t) (plist-get args :acp-notification)))
+                      :notification-handler
+                      (lambda (_args)
+                        (push 'handler calls)
+                        nil)))))
+        (map-put! state :client (acp-make-client
+                                :command "unused"
+                                :context-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell--on-notification)
+                   (lambda (&rest _args)
+                     (push 'core calls))))
+          (agent-shell--subscribe-to-client-events :state state)
+          (dolist (handler (map-nested-elt state '(:client :notification-handlers)))
+            (funcall handler '((method . "_example/status")))))
+        (should (eq hook-state state))
+        ;; Core is stubbed, so only a claimed notification records activity.
+        (should (eq (and (map-elt state :last-activity-time) t) claimed))
+        (should (equal (reverse calls)
+                       (if claimed
+                           '(adapter hook)
+                         '(adapter hook handler core))))))))
+
+(ert-deftest agent-shell--subscribe-to-client-events-incoming-request-functions-test ()
+  "Test claiming hooks run before core, and a claim skips core."
+  (dolist (claimed '(nil t))
+    (with-temp-buffer
+      (let* ((calls nil)
+             (hook-args nil)
+             (agent-shell-incoming-request-functions
+              (list (lambda (args)
+                      (setq hook-args args)
+                      (push 'hook calls)
+                      claimed)))
+             (state (agent-shell--make-state
+                     :buffer (current-buffer)
+                     :agent-config (agent-shell-make-agent-config
+                                    :identifier 'test))))
+        (map-put! state :client (acp-make-client
+                                :command "unused"
+                                :context-buffer (current-buffer)))
+        (cl-letf (((symbol-function 'agent-shell--on-request)
+                   (lambda (&rest _args)
+                     (push 'core calls))))
+          (agent-shell--subscribe-to-client-events :state state)
+          (dolist (handler (map-nested-elt state '(:client :request-handlers)))
+            (funcall handler '((method . "_example/ask") (id . 1)))))
+        (should (eq (map-elt hook-args :state) state))
+        (should (equal (map-elt hook-args :acp-request)
+                       '((method . "_example/ask") (id . 1))))
+        (should (equal (reverse calls)
+                       (if claimed
+                           '(hook)
+                         '(hook core))))))))
 
 (ert-deftest agent-shell--buffer-name-prefix-test ()
   "Test `agent-shell--buffer-name-prefix' across formats."
@@ -12411,6 +12537,123 @@ at or after point, which puts diagnostics from other lines at point."
                    (push (apply #'format format-string args) messages)))))
       (agent-shell-active-message-hide :active-message active-message))
     (should-not messages)))
+
+(ert-deftest agent-shell-quick-prompt-requires-preferred-config-test ()
+  "Without a preferred agent, no shell starts and nothing is read."
+  (let ((agent-shell-preferred-agent-config nil)
+        (started nil))
+    (cl-letf (((symbol-function 'agent-shell--new-shell)
+               (lambda (&rest _) (setq started t)))
+              ((symbol-function 'read-from-minibuffer)
+               (lambda (&rest _) (error "Should not prompt"))))
+      (should-error (call-interactively #'agent-shell-quick-prompt)
+                    :type 'user-error)
+      (should-error (agent-shell-quick-prompt :prompt "hello")
+                    :type 'user-error))
+    (should-not started)))
+
+(ert-deftest agent-shell-quick-prompt-submits-to-shell-buffer-test ()
+  "The prompt goes to the new shell buffer, never the viewport."
+  (let ((config '((:identifier . quick-agent)))
+        (agent-shell-preferred-agent-config '(preselect . quick-agent))
+        (agent-shell-prefer-viewport-interaction t)
+        (shell-buffer (generate-new-buffer " *quick*"))
+        (new-shell-args nil)
+        (insert-args nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--resolved-agent-configs)
+                   (lambda () (list config)))
+                  ((symbol-function 'agent-shell--new-shell-cwd)
+                   (lambda () "/project/"))
+                  ((symbol-function 'read-from-minibuffer)
+                   (lambda (&rest _) "do the thing"))
+                  ((symbol-function 'agent-shell--new-shell)
+                   (lambda (&rest args) (setq new-shell-args args) shell-buffer))
+                  ((symbol-function 'agent-shell--insert-to-shell-buffer)
+                   (lambda (&rest args) (setq insert-args args)))
+                  ((symbol-function 'agent-shell-viewport--show-buffer)
+                   (lambda (&rest _) (error "Should not use viewport"))))
+          (call-interactively #'agent-shell-quick-prompt)
+          (should (equal (plist-get new-shell-args :location) "/project/"))
+          (should (equal (plist-get new-shell-args :config) config))
+          (should (equal (plist-get insert-args :text) "do the thing"))
+          (should (plist-get insert-args :submit))
+          (should (eq (plist-get insert-args :shell-buffer) shell-buffer)))
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell-quick-prompt-copies-region-into-minibuffer-test ()
+  "An active region becomes the minibuffer's initial input."
+  (let ((agent-shell-preferred-agent-config 'quick-agent)
+        (transient-mark-mode t)
+        (initial-input nil)
+        (read-keymap nil)
+        (insert-args nil))
+    (cl-letf (((symbol-function 'agent-shell--resolved-agent-configs)
+               (lambda () (list '((:identifier . quick-agent)))))
+              ((symbol-function 'agent-shell--new-shell-cwd)
+               (lambda () "/project/"))
+              ((symbol-function 'read-from-minibuffer)
+               (lambda (_prompt &optional initial keymap &rest _)
+                 (should minibuffer-allow-text-properties)
+                 (setq initial-input initial)
+                 (setq read-keymap keymap)
+                 (concat "explain this" (car initial))))
+              ((symbol-function 'agent-shell--new-shell)
+               (lambda (&rest _) (current-buffer)))
+              ((symbol-function 'agent-shell--insert-to-shell-buffer)
+               (lambda (&rest args) (setq insert-args args))))
+      (with-temp-buffer
+        (insert "selected text")
+        (set-mark (point-min))
+        (goto-char (point-max))
+        (activate-mark)
+        (call-interactively #'agent-shell-quick-prompt)
+        (should (equal (substring-no-properties (car initial-input))
+                       "\n\nselected text"))
+        (should (equal (cdr initial-input) 1))
+        (should (eq read-keymap agent-shell-quick-prompt-map))
+        (should (equal (substring-no-properties (plist-get insert-args :text))
+                       "explain this\n\nselected text"))
+        (should-not (region-active-p))))))
+
+(ert-deftest agent-shell-quick-prompt-yank-inserts-clipboard-image-test ()
+  "A clipboard image is appended after a blank line, leaving point put."
+  (let ((saved-to nil))
+    (cl-letf (((symbol-function 'window-system) (lambda (&rest _) 'ns))
+              ((symbol-function 'agent-shell--dot-subdir)
+               (lambda (_subdir) "/project/.agent-shell/screenshots"))
+              ((symbol-function 'agent-shell--save-clipboard-image)
+               (lambda (&rest args)
+                 (setq saved-to (plist-get args :destination-dir))
+                 "/project/.agent-shell/screenshots/clipboard.png"))
+              ((symbol-function 'agent-shell--get-files-context)
+               (lambda (&rest args)
+                 (format "@%s" (car (plist-get args :files)))))
+              ((symbol-function 'yank)
+               (lambda (&rest _) (error "Should not yank text"))))
+      (with-temp-buffer
+        (insert "look at\n\nregion")
+        (goto-char 8)
+        (agent-shell-quick-prompt-yank)
+        (should (equal saved-to "/project/.agent-shell/screenshots"))
+        (should (equal (buffer-string)
+                       "look at\n\nregion\n\n@/project/.agent-shell/screenshots/clipboard.png"))
+        (should (equal (point) 8))))))
+
+(ert-deftest agent-shell-quick-prompt-yank-falls-back-to-yank-test ()
+  "Without a clipboard image, text is yanked as usual."
+  (let ((kill-ring '("killed text"))
+        (kill-ring-yank-pointer nil)
+        (interprogram-paste-function nil))
+    (setq kill-ring-yank-pointer kill-ring)
+    (cl-letf (((symbol-function 'window-system) (lambda (&rest _) 'ns))
+              ((symbol-function 'agent-shell--dot-subdir)
+               (lambda (_subdir) "/project/.agent-shell/screenshots"))
+              ((symbol-function 'agent-shell--save-clipboard-image)
+               (lambda (&rest _) nil)))
+      (with-temp-buffer
+        (agent-shell-quick-prompt-yank)
+        (should (equal (buffer-string) "killed text"))))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here

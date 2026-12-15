@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 1.0.4
-;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.20.1"))
+;; Version: 1.0.5
+;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.21.1"))
 
-(defconst agent-shell--version "1.0.4")
+(defconst agent-shell--version "1.0.5")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -16,7 +16,7 @@
 ;; in sync with it.
 (defconst agent-shell--shell-maker-minimum-version "0.98.3")
 
-(defconst agent-shell--acp-minimum-version "0.20.1")
+(defconst agent-shell--acp-minimum-version "0.21.1")
 
 ;; This package is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -216,6 +216,85 @@ once the agent moves on (see `agent-shell--sync-activity-group-fold')."
   "Hook run after an `agent-shell-mode' buffer is fully initialized.
 Runs after the buffer-local state has been set up, so it is safe to
 call `agent-shell-subscribe-to' from here.")
+
+(defvar agent-shell-incoming-notification-functions nil
+  "Abnormal hook to claim incoming ACP notifications.
+
+Each function is called with an alist containing:
+
+  :state            - The shell's state.
+  :acp-notification - The notification, after the agent config's
+                      `:notification-adapter' (if any) has run.
+
+A function returning non-nil claims the notification: no further
+functions run, and neither the agent config's `:notification-handler'
+nor the built-in handling sees it.  Return nil for anything not fully
+handled.
+
+For example, to handle a custom notification:
+
+  (add-hook \\='agent-shell-incoming-notification-functions
+            (lambda (args)
+              (when (equal (map-nested-elt args \\='(:acp-notification method))
+                           \"_example/status\")
+                (message \"%s\" (map-nested-elt
+                                args \\='(:acp-notification params text)))
+                t)))
+
+Runs for every notification, the main session's included, so a claim
+replaces all of its built-in rendering.")
+
+(defvar agent-shell-incoming-request-functions nil
+  "Abnormal hook to claim incoming ACP requests.
+
+Each function is called with an alist containing:
+
+  :state       - The shell's state.
+  :acp-request - The request.
+
+A function returning non-nil claims the request: no further functions
+run, and the built-in handling (permission dialogs included) doesn't
+see it.  The claiming function must then respond to the request, or
+the agent waits on it indefinitely.  Return nil for anything not
+fully handled.
+
+For example, to answer a custom request:
+
+  (add-hook \\='agent-shell-incoming-request-functions
+            (lambda (args)
+              (when (equal (map-nested-elt args \\='(:acp-request method))
+                           \"_example/ask\")
+                (acp-send-response
+                 :client (map-nested-elt args \\='(:state :client))
+                 :response `((:request-id . ,(map-nested-elt
+                                              args \\='(:acp-request id)))
+                             (:result . ((answer . \"yes\")))))
+                t)))")
+
+(defvar agent-shell-outgoing-request-decorator-functions nil
+  "Abnormal hook to decorate outgoing ACP requests before they are sent.
+
+Each function is called with an alist containing:
+
+  :state       - The shell's state.
+  :acp-request - The request alist (with :method, :params, etc.), as
+                 decorated by the functions before it.
+
+Each returns the (possibly modified) request, passed on to the next.
+Returning nil leaves the request unchanged.  A function that signals
+an error is reported and skipped.
+
+For example, to advertise a client capability:
+
+  (add-hook \\='agent-shell-outgoing-request-decorator-functions
+            (lambda (args)
+              (when (equal (map-nested-elt args \\='(:acp-request :method))
+                           \"initialize\")
+                ...)
+              (map-elt args :acp-request)))
+
+Runs for every outgoing request, before
+`agent-shell-outgoing-request-decorator', which gets the last word.")
 
 (defvar agent-shell-permission-responder-function nil
   "When non-nil, a function called before showing the permission prompt.
@@ -556,8 +635,64 @@ passed through to `acp-make-client'."
                      :environment-variables environment-variables
                      :context-buffer context-buffer
                      :outgoing-request-decorator (when context-buffer
-                                                   (map-elt (buffer-local-value 'agent-shell--state context-buffer)
-                                                            :outgoing-request-decorator)))))
+                                                   (lambda (acp-request)
+                                                     (agent-shell--decorate-outgoing-request
+                                                      :shell-buffer context-buffer
+                                                      :acp-request acp-request))))))
+
+(cl-defun agent-shell--decorate-outgoing-request (&key shell-buffer acp-request)
+  "Return ACP-REQUEST as decorated for SHELL-BUFFER.
+
+Runs `agent-shell-outgoing-request-decorator-functions' (including
+SHELL-BUFFER's local ones), then the shell's own decorator (see
+`agent-shell-outgoing-request-decorator') last.  A decorator returning
+nil or signalling an error leaves the request as it was.  For example,
+with a hook function adding a `subagents' client capability:
+
+  ((:method . \"initialize\")
+   (:params (clientCapabilities (fs (readTextFile . t)))))
+  => ((:method . \"initialize\")
+      (:params (clientCapabilities (fs (readTextFile . t)) (subagents))))"
+  (if (buffer-live-p shell-buffer)
+      (with-current-buffer shell-buffer
+        (let ((decorated-acp-request acp-request))
+          (run-hook-wrapped 'agent-shell-outgoing-request-decorator-functions
+                            (lambda (decorator)
+                              (setq decorated-acp-request (agent-shell--apply-request-decorator
+                                                           :decorator decorator
+                                                           :args `((:state . ,agent-shell--state)
+                                                                   (:acp-request . ,decorated-acp-request))))
+                              ;; Keep going, so every decorator runs.
+                              nil))
+          (if-let* ((decorator (map-elt agent-shell--state :outgoing-request-decorator)))
+              (agent-shell--apply-request-decorator
+               :decorator (lambda (args)
+                            (funcall decorator (map-elt args :acp-request)))
+               :args `((:state . ,agent-shell--state)
+                       (:acp-request . ,decorated-acp-request)))
+            decorated-acp-request)))
+    acp-request))
+
+(cl-defun agent-shell--apply-request-decorator (&key decorator args)
+  "Return the request DECORATOR makes of the :acp-request in ARGS.
+
+ARGS is an alist with :state and :acp-request, which DECORATOR is
+called with.  When DECORATOR returns nil or signals an error, the
+:acp-request in ARGS is returned unchanged.  For example, with ARGS'
+:acp-request being ((:method . \"initialize\")):
+
+  DECORATOR returning ((:method . \"initialize\") (:id . 1))
+  => ((:method . \"initialize\") (:id . 1))
+
+  DECORATOR returning nil, or signalling an error
+  => ((:method . \"initialize\"))"
+  (condition-case err
+      (or (funcall decorator args)
+          (map-elt args :acp-request))
+    (error
+     (message "agent-shell: request decorator for %s errored: %S"
+              (map-nested-elt args '(:acp-request :method)) err)
+     (map-elt args :acp-request))))
 
 (defcustom agent-shell-text-file-capabilities t
   "Whether agents are initialized with read/write text file capabilities.
@@ -1283,12 +1418,13 @@ injecting agent-specific metadata (e.g. system prompt extensions) into
 requests.
 
 The function receives the full request alist (with :method, :params, etc.)
-and should return the decorated request.  Returning nil is treated as an
-error and the original request is sent unchanged.
+and should return the decorated request.  Returning nil leaves the
+request unchanged.
 
-This is passed through to `acp-make-client' as :outgoing-request-decorator.
-The keyword argument to `agent-shell-start' takes precedence over this
-variable when both are set."
+This runs after `agent-shell-outgoing-request-decorator-functions', so
+it gets the last word over decorators packages add there.  The keyword
+argument to `agent-shell-start' takes precedence over this variable
+when both are set."
   :type '(choice (const :tag "None" nil)
                  function)
   :group 'agent-shell)
@@ -1807,6 +1943,87 @@ When NO-DISPLAY is non-nil, don't display the shell buffer."
   (agent-shell--new-shell :location (expand-file-name "~/Downloads")
                           :config config
                           :no-display no-display))
+
+;; Inherit yank's `delete-selection' property so
+;; `delete-selection-mode' replaces the active region on paste.
+(put 'agent-shell-quick-prompt-yank 'delete-selection 'yank)
+(defun agent-shell-quick-prompt-yank (&optional arg)
+  "Yank text or a clipboard image into `agent-shell-quick-prompt' input.
+
+If the clipboard contains an image, save it to the screenshots
+directory of the shell about to start and append it as file context
+after a blank line, as `agent-shell-yank-dwim' does in the shell.
+Point stays where it is.  For example:
+
+  |
+
+  @.agent-shell/screenshots/clipboard-20261214-101512.png
+
+Otherwise, invoke `yank' with ARG as usual."
+  (interactive "*P")
+  (if-let* (((window-system))
+            (image-path (agent-shell--save-clipboard-image
+                         :destination-dir (agent-shell--dot-subdir "screenshots")
+                         :no-error t)))
+      (save-excursion
+        (goto-char (point-max))
+        (insert "\n\n"
+                (agent-shell--get-files-context
+                 :files (list image-path)
+                 :agent-cwd (agent-shell--new-shell-cwd))))
+    (yank arg)))
+
+(defvar-keymap agent-shell-quick-prompt-map
+  :doc "Keymap for reading `agent-shell-quick-prompt' input."
+  :parent minibuffer-local-map
+  "<remap> <yank>" #'agent-shell-quick-prompt-yank)
+
+;;;###autoload
+(cl-defun agent-shell-quick-prompt (&key prompt)
+  "Start a new shell with the preferred agent and submit PROMPT to it.
+
+PROMPT is read from the minibuffer and goes straight to the shell
+buffer, bypassing the viewport.  The shell starts in the project root,
+or `default-directory' outside a project.
+
+An active region is copied into the minibuffer, formatted as with
+`agent-shell-send-region'.  For example, with lines 10 to 12 of foo.el
+selected, the minibuffer starts with point on an empty line, followed
+by a blank line and the region:
+
+  |
+
+  foo.el:10-12
+
+  <numbered lines 10 to 12>
+
+Yanking a clipboard image attaches it, as in the shell (see
+`agent-shell-quick-prompt-yank').
+
+Errors unless `agent-shell-preferred-agent-config' is set."
+  (interactive
+   (progn
+     (unless (agent-shell--resolve-preferred-config)
+       (user-error "Set `agent-shell-preferred-agent-config' first"))
+     ;; Keep image previews and file links for the shell.
+     (let ((minibuffer-allow-text-properties t))
+       (list :prompt (read-from-minibuffer
+                      "Quick prompt: "
+                      (when-let* ((region (agent-shell--get-region-context
+                                           :deactivate t :no-error t
+                                           :agent-cwd (agent-shell--new-shell-cwd))))
+                        (cons (concat "\n\n" region) 1))
+                      agent-shell-quick-prompt-map)))))
+  (when (string-empty-p (string-trim (or prompt "")))
+    (user-error "Nothing to send"))
+  (agent-shell--insert-to-shell-buffer
+   :text prompt
+   :submit t
+   :no-focus t
+   :shell-buffer (agent-shell--new-shell
+                  :location (agent-shell--new-shell-cwd)
+                  :config (or (agent-shell--resolve-preferred-config)
+                              (user-error "Set `agent-shell-preferred-agent-config' first")))))
 
 (cl-defun agent-shell--new-shell (&key location config no-display)
   "Start a new agent shell at LOCATION.
@@ -9741,14 +9958,17 @@ the text:
   (acp-subscribe-to-notifications
    :client (map-elt state :client)
    :on-notification (lambda (acp-notification)
-                      (let ((adapted-notification
-                             (agent-shell--adapt-notification
-                              :state state
-                              :acp-notification acp-notification)))
-                        (if-let* ((handler (map-nested-elt state '(:agent-config :notification-handler)))
-                                  ((functionp handler))
-                                  ((funcall handler `((:state . ,state)
-                                                      (:acp-notification . ,adapted-notification)))))
+                      (let* ((adapted-notification
+                              (agent-shell--adapt-notification
+                               :state state
+                               :acp-notification acp-notification))
+                             (args `((:state . ,state)
+                                     (:acp-notification . ,adapted-notification))))
+                        (if (or (run-hook-with-args-until-success
+                                 'agent-shell-incoming-notification-functions args)
+                                (when-let* ((handler (map-nested-elt state '(:agent-config :notification-handler)))
+                                            ((functionp handler)))
+                                  (funcall handler args)))
                             (map-put! state :last-activity-time (current-time))
                           (agent-shell--on-notification
                            :state state
@@ -9756,7 +9976,11 @@ the text:
   (acp-subscribe-to-requests
    :client (map-elt state :client)
    :on-request (lambda (acp-request)
-                 (agent-shell--on-request :state state :acp-request acp-request))))
+                 (unless (run-hook-with-args-until-success
+                          'agent-shell-incoming-request-functions
+                          `((:state . ,state)
+                            (:acp-request . ,acp-request)))
+                   (agent-shell--on-request :state state :acp-request acp-request)))))
 
 (defun agent-shell--parse-file-mentions (prompt)
   "Parse @ file mentions from PROMPT string.
@@ -11181,16 +11405,7 @@ MESSAGE-TEXT: Optional message to display after sending the response."
                  (cons :cancelled cancelled)))
     (when message-text
       (message "%s" message-text))
-    ;; Jump to any remaining permission buttons, or go to end of buffer.
-    (or (agent-shell-jump-to-latest-permission-button-row)
-        (goto-char (point-max)))
-    (when-let* (((map-elt state :buffer))
-                (viewport-buffer (agent-shell-viewport--buffer
-                                  :shell-buffer (map-elt state :buffer)
-                                  :existing-only t)))
-      (with-current-buffer viewport-buffer
-        (or (agent-shell-jump-to-latest-permission-button-row)
-            (goto-char (point-max)))))))
+    (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state)))
 
 (cl-defun agent-shell--resolve-permission-choice-to-action (&key choice actions)
   "Resolve `agent-shell-diff' CHOICE to permission action from ACTIONS.
@@ -11430,6 +11645,59 @@ Returns non-nil if a permission button was found, nil otherwise."
       (dolist (window (get-buffer-window-list (current-buffer) nil t))
         (set-window-point window target)))
     t))
+
+(defun agent-shell--jump-to-latest-pending-prompt ()
+  "Jump to the latest pending permission or elicitation form, else the end.
+
+Whichever of the two sits later in the buffer wins, so answering one
+prompt moves on to the next one waiting, whatever its kind.  With
+nothing left waiting, point lands at `point-max'.
+
+For example, with a permission waiting above a pending form, point
+lands inside the form's \"(*)\":
+
+   [ Allow (y) ] [ Reject (n) ]
+
+   ╭─
+
+       Which approach should I take?
+
+            (*) Refactor first
+            ( ) Add first
+
+        Submit   Decline
+
+   ╰─
+
+Swap them around and point lands on the \"y\" of \"Allow (y)\".
+
+Like the jumps it defers to, syncs point into every window showing the
+buffer, across frames."
+  (let ((permission (save-mark-and-excursion
+                      (goto-char (point-max))
+                      (agent-shell-previous-permission-button)))
+        (form (agent-shell-elicitation--latest-form-position)))
+    (cond
+     ((and permission (or (not form) (> permission form)))
+      (agent-shell-jump-to-latest-permission-button-row))
+     (form
+      (agent-shell-elicitation-jump-to-latest-form))
+     (t
+      (goto-char (point-max))
+      (dolist (window (get-buffer-window-list (current-buffer) nil t))
+        (set-window-point window (point-max)))))))
+
+(cl-defun agent-shell--jump-to-latest-pending-prompt-in-all-buffers (&key state)
+  "Jump to the latest pending prompt in STATE's shell buffer and viewport.
+
+See `agent-shell--jump-to-latest-pending-prompt'."
+  (with-current-buffer (map-elt state :buffer)
+    (agent-shell--jump-to-latest-pending-prompt))
+  (when-let* ((viewport-buffer (agent-shell-viewport--buffer
+                               :shell-buffer (map-elt state :buffer)
+                               :existing-only t)))
+    (with-current-buffer viewport-buffer
+      (agent-shell--jump-to-latest-pending-prompt))))
 
 (defun agent-shell-next-permission-button ()
   "Jump to the next button."
