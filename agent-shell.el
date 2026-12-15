@@ -434,10 +434,16 @@ For example, to drop idle-compaction notices:
   "Seconds to coalesce streamed message and thought chunks before rendering.
 
 Batching avoids re-rendering a growing markdown body on every chunk.
+Visible replies are paced over at most three timer ticks per batch.
 Other fragment or plain text updates flush pending chunks first,
 preserving their order.
 
 Nil renders every chunk.")
+
+(defvar-local agent-shell--reply-view nil
+  "How to display the next part of a live reply.
+`waiting' frames the opening once, `holding' lets the window fill,
+and nil leaves navigation to the reader.")
 
 (defcustom agent-shell-markdown-render-function
   #'agent-shell-markdown-replace-markup
@@ -3214,6 +3220,12 @@ mouse selection or a kill where mark > point) is normalized."
         (if (get-text-property 0 'agent-shell-block-quote match) "" match))
       text nil t))))
 
+(defun agent-shell-jump-to-latest ()
+  "Go to the live prompt and follow new output until you scroll away."
+  (interactive)
+  (setq agent-shell--reply-view nil)
+  (goto-char (point-max)))
+
 (defvar-keymap agent-shell-mode-map
   :parent shell-maker-mode-map
   :doc "Keymap for `agent-shell-mode'."
@@ -3232,6 +3244,7 @@ mouse selection or a kill where mark > point) is normalized."
   "C-c C-v" #'agent-shell-set-session-model
   "C-c C-t" #'agent-shell-set-session-thought-level
   "C-c C-o" #'agent-shell-other-buffer
+  "C-<end>" #'agent-shell-jump-to-latest
   "C-c C-s" #'agent-shell-set-session-config-option
   "<remap> <yank>" #'agent-shell-yank-dwim
   "<remap> <kill-ring-save>" #'agent-shell-copy-dwim
@@ -3994,6 +4007,7 @@ Clears STATE's `:expanded-activity-group'."
                           (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
              (agent-shell--update-streamed-fragment
               :state state
+              :reply t
               ;; Out of turn, key under a dedicated namespace so the
               ;; message forms its own fragment rather than coalescing
               ;; into the previous turn's final message.
@@ -6279,7 +6293,7 @@ timer is rearmed."
                                (when-let* ((buffer (map-elt state :buffer))
                                            ((buffer-live-p buffer)))
                                  (with-current-buffer buffer
-                                   (agent-shell--flush-stream-render state)))))))))
+                                   (agent-shell--stream-render-step state)))))))))
 
 (defun agent-shell--cancel-stream-render-timer (state)
   "Cancel STATE's pending stream render timer, if any."
@@ -6302,6 +6316,7 @@ CHUNK is an alist like:
    :namespace-id (map-elt chunk :namespace-id)
    :block-id (map-elt chunk :block-id)
    :body (map-elt chunk :body)
+   :streamed-reply (map-elt chunk :reply)
    :append t
    :create-new (map-elt chunk :create-new)
    :navigation 'never
@@ -6316,36 +6331,119 @@ CHUNK is an alist like:
     (agent-shell--cancel-stream-render-timer state)
     (agent-shell--render-streamed-chunk state pending)))
 
-(cl-defun agent-shell--update-streamed-fragment (&key state namespace-id block-id body
+(defun agent-shell--stream-cut (text ticks)
+  "Find a line or phrase boundary in TEXT on early timer TICKS (0 or 1)."
+  (save-match-data
+    (let ((target (/ (length text) (- 3 ticks))))
+      (cond
+       ((or (string-match "\n+" text target)
+            (string-match "\n+" text))
+        (match-end 0))
+       ((and (string-match "\\`[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]" text)
+             (string-match "[ \t]+" text (max target (1- (match-end 0)))))
+        (match-end 0))
+       (t 0)))))
+
+(defun agent-shell--stream-render-step (state)
+  "Render one paced batch in STATE, leaving explicit flushes synchronous.
+Drain a burst over at most three ticks, even for a long URL or text
+without spaces.  Render bulk output in one pass."
+  (when-let* ((chunk (map-elt state :stream-render-pending)))
+    (let* ((body (map-elt chunk :body))
+           (ticks (map-elt chunk :ticks 0))
+           ;; Use cached geometry only.  A stale end can affect pacing,
+           ;; never which text is inserted or where the reader stays.
+           (window (and (map-elt chunk :reply)
+                        (< ticks 2)
+                        (< (length body) 4096)
+                        (get-buffer-window (current-buffer) 'visible)))
+           (cut (cond
+                 ((not window) (length body))
+                 ((and (not (eobp))
+                       (< (or (window-end window) (point-max)) (point-max)))
+                  0)
+                 (t (agent-shell--stream-cut body ticks)))))
+      (if (= cut (length body))
+          (agent-shell--flush-stream-render state)
+        (map-put! chunk :ticks (1+ ticks))
+        (agent-shell--arm-stream-render-timer state)
+        (when (> cut 0)
+          (let ((head (copy-alist chunk)))
+            (map-put! head :body (substring body 0 cut))
+            (map-put! chunk :create-new nil)
+            (map-put! chunk :body (substring body cut))
+            (agent-shell--render-streamed-chunk state head)))))))
+
+(cl-defun agent-shell--update-streamed-fragment (&key state namespace-id block-id body reply
                                                       create-new above-last-prompt)
   "Append BODY to streamed fragment BLOCK-ID in STATE.
 
+REPLY distinguishes visible agent messages from thought continuations.
 NAMESPACE-ID, CREATE-NEW, and ABOVE-LAST-PROMPT follow
 `agent-shell--update-fragment'.  Chunks for the same fragment are
 batched while `agent-shell--stream-render-interval' is non-nil.  A
 different fragment or CREATE-NEW flushes the previous batch first."
-  (let ((chunk (list (cons :namespace-id namespace-id)
-                     (cons :block-id block-id)
-                     (cons :body body)
-                     (cons :create-new create-new)
-                     (cons :above-last-prompt above-last-prompt)))
-        (pending (map-elt state :stream-render-pending)))
-    (cond
-     ((not agent-shell--stream-render-interval)
-      (agent-shell--render-streamed-chunk state chunk))
-     ((and pending
-           (not create-new)
-           (equal (map-elt pending :namespace-id) namespace-id)
-           (equal (map-elt pending :block-id) block-id))
-      (map-put! pending :body (concat (map-elt pending :body) body)))
-     (t
-      (agent-shell--flush-stream-render state)
-      (map-put! state :stream-render-pending chunk)
-      (agent-shell--arm-stream-render-timer state)))))
+  (let ((pending (map-elt state :stream-render-pending)))
+    (if (and pending agent-shell--stream-render-interval
+             (not create-new)
+             (equal (map-elt pending :namespace-id) namespace-id)
+             (equal (map-elt pending :block-id) block-id))
+        (map-put! pending :body (concat (map-elt pending :body) body))
+      (let ((chunk (list (cons :namespace-id namespace-id)
+                         (cons :block-id block-id)
+                         (cons :body body)
+                         (cons :reply reply)
+                         (cons :ticks 0)
+                         (cons :create-new create-new)
+                         (cons :above-last-prompt above-last-prompt))))
+        (when pending
+          (agent-shell--flush-stream-render state))
+        (if (not agent-shell--stream-render-interval)
+            (agent-shell--render-streamed-chunk state chunk)
+          (map-put! state :stream-render-pending chunk)
+          (agent-shell--arm-stream-render-timer state))))))
+
+(defun agent-shell--hold-reply (window start)
+  "Keep WINDOW at START without letting redisplay chase the prompt.
+When the prompt reaches the scroll margin, park point in the reply."
+  (unless (= start (window-start window))
+    (set-window-start window start t))
+  (let ((position (pos-visible-in-window-p (point-max) window t)))
+    (when (or (not position)
+              (>= (cadr position)
+                  (- (window-body-height window t)
+                     (* (+ scroll-margin 2) (frame-char-height (window-frame window))))))
+      (setq agent-shell--reply-view nil)
+      (goto-char start)
+      (vertical-motion (min (+ 2 scroll-margin) (/ (window-body-height window) 2)) window))))
+
+(defun agent-shell--display-reply (window start following opening)
+  "Keep WINDOW at START when reading, or frame a new reply at OPENING.
+FOLLOWING says whether the prompt was visible before the edit."
+  (cond
+   ((not following)
+    (setq agent-shell--reply-view nil)
+    (if (and (eobp) (not mark-active) (not shell-maker-inhibit-auto-scroll)
+             (not (pos-visible-in-window-p (point-max) window)))
+        (agent-shell--hold-reply window start)
+      (unless (= start (window-start window))
+        (set-window-start window start t))))
+   ((not agent-shell--reply-view))
+   ((or mark-active (< (or (agent-shell--prompt-input-start) (point-max)) (point-max)))
+    (setq agent-shell--reply-view nil))
+   (opening
+    (setq agent-shell--reply-view 'holding)
+    (agent-shell--hold-reply
+     window (max start (save-excursion
+                         (goto-char opening)
+                         (vertical-motion -2 window)
+                         (point)))))
+   ((eq agent-shell--reply-view 'holding)
+    (agent-shell--hold-reply window start))))
 
 (cl-defun agent-shell--update-fragment (&key state namespace-id block-id label-left label-right
                                              body append create-new navigation expanded
-                                             render-body-images above-last-prompt
+                                             render-body-images above-last-prompt streamed-reply
                                              group-id group-label (group-expanded t))
   "Update fragment in the shell buffer.
 
@@ -6364,12 +6462,14 @@ instead of after it (typical for notifications arriving out of
 turn).  Ignored while `agent-shell-persistent-prompt-enabled' is on, where a
 prompt is live for the whole turn and everything renders above it.
 Programmatic fragment updates do not enter undo history.
+STREAMED-REPLY means BODY is a paced part of the current answer.
 
 GROUP-ID nests this block under a collapsible group header, materialized
 from GROUP-LABEL on first use (see `agent-shell-ui-make-fragment-model'),
 with GROUP-EXPANDED as the group's initial fold state."
-  ;; Streamed text lands before this fragment, never after it.
-  (agent-shell--flush-stream-render state)
+  ;; A paced reply's pending suffix belongs after this part, not before.
+  (unless streamed-reply
+    (agent-shell--flush-stream-render state))
   ;; A persistent prompt is live for the whole turn, so there is always one
   ;; to render above and every write goes there.  Callers decide
   ;; ABOVE-LAST-PROMPT from whether the shell is busy, which only tells
@@ -6487,7 +6587,8 @@ with GROUP-EXPANDED as the group's initial fold state."
                              :position (mark t)
                              :prompt-start late-prompt-start)))
            (saved-mark-active mark-active)
-           (saved-window-start (and window (window-start window))))
+           (saved-window-start (and window (window-start window)))
+           (opening nil))
       (agent-shell--with-buffer-narrowed-to late-prompt-start
         (shell-maker-with-auto-scroll-edit
          (when-let* ((range (agent-shell-ui-update-fragment
@@ -6553,6 +6654,8 @@ with GROUP-EXPANDED as the group's initial fold state."
                                              :external-renderers nil
                                              :complete t)
                (widen))))
+         (when (and streamed-reply (eq agent-shell--reply-view 'waiting))
+           (setq opening (map-nested-elt range '(:body :start))))
          (run-hook-with-args 'agent-shell-section-functions range))))
       ;; Late-arrival inserts run under a narrow that ends at
       ;; `comint-last-prompt'.  The auto-scroll branch of
@@ -6568,10 +6671,8 @@ with GROUP-EXPANDED as the group's initial fold state."
         (when saved-mark
           (set-marker (mark-marker) saved-mark))
         (setq mark-active saved-mark-active))
-      ;; Same as the viewport above: restore for a reader scrolled
-      ;; back, never while following (see #964).
-      (when (and window (not follow-output))
-        (set-window-start window saved-window-start t))
+      (when window
+        (agent-shell--display-reply window saved-window-start follow-output opening))
       (when (markerp saved-point)
         (set-marker saved-point nil))
       (when (markerp saved-mark)
@@ -10436,6 +10537,9 @@ reads the buffer's prompt capabilities."
        :heartbeat (map-elt agent-shell--state :heartbeat)))
 
     (agent-shell--cancel-idle-timer)
+    (setq agent-shell--reply-view 'waiting)
+    (unless indicate-buffer-boundaries
+      (setq-local indicate-buffer-boundaries '((down . right))))
     (agent-shell--emit-event :event 'input-submitted
                              :data (list (cons :prompt (substring-no-properties expanded-prompt))))
 
@@ -10474,6 +10578,7 @@ reads the buffer's prompt capabilities."
      :on-success (lambda (acp-response)
                    ;; Before the turn-end footer scans the fragment bodies.
                    (agent-shell--flush-stream-render (agent-shell--state))
+                   (setq agent-shell--reply-view nil)
                    (agent-shell--separate-transcript-after-agent-message
                     :last-entry-type (map-elt (agent-shell--state) :last-entry-type)
                     :file-path agent-shell--transcript-file)
@@ -10554,6 +10659,8 @@ Continue?" (agent-shell--prompt-queue-summary)))
                       (t
                        (agent-shell--prompt-queue-display :skip-summary t)))))
      :on-failure (lambda (acp-error raw-message)
+                   (agent-shell--flush-stream-render (agent-shell--state))
+                   (setq agent-shell--reply-view nil)
                    ;; A failed/interrupted turn may have stopped mid
                    ;; agent_message_chunk, leaving the transcript body
                    ;; without a trailing newline.  Separate it so the

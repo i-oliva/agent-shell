@@ -883,6 +883,63 @@ block -- covering the dispatch path, not just the helper in isolation."
         (should (plist-get (car rendered) :append))
         (should-not (map-elt state :stream-render-timer))))))
 
+(ert-deftest agent-shell--stream-render-paces-visible-reply-test ()
+  "Show whole words and flush the rest in order before a tool call."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (let ((agent-shell--stream-render-interval 30)
+             (state agent-shell--state))
+         (agent-shell--update-streamed-fragment
+          :state state :block-id "a" :reply t :create-new t :body "Hello there wor")
+         (agent-shell--stream-render-step state)
+         (should (string-match-p "Hello there" (buffer-string)))
+         (should-not (string-match-p "there wor" (buffer-string)))
+         (agent-shell--update-streamed-fragment
+          :state state :block-id "a" :reply t :body "ld.")
+         (agent-shell--update-fragment :state state :block-id "tool" :body "Tool result")
+         (goto-char (point-min))
+         (should (search-forward "Hello there world." nil t))
+         (should (search-forward "Tool result" nil t))
+         (should-not (map-elt state :stream-render-timer))
+         (should-not (map-elt state :stream-render-pending))))
+     :busy t)))
+
+(ert-deftest agent-shell--stream-render-bounds-delay-test ()
+  "A visible reply without spaces cannot stall waiting for a word break."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (let ((agent-shell--stream-render-interval 30)
+            (state (agent-shell--make-state :buffer (current-buffer)))
+            (rendered nil))
+        (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                   (lambda (&rest args) (push (plist-get args :body) rendered))))
+          (dolist (part '("https://" "example.org/" "test"))
+            (agent-shell--update-streamed-fragment :state state :block-id "a" :reply t :body part)
+            (agent-shell--stream-render-step state))
+          (should (equal rendered '("https://example.org/test")))
+          (should-not (map-elt state :stream-render-timer)))))))
+
+(ert-deftest agent-shell--stream-render-offscreen-test ()
+  "Batch a burst below the reader instead of animating it out of view."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (apply #'concat (make-list 100 "History\n")))
+      (goto-char (point-min))
+      (let ((agent-shell--stream-render-interval 30)
+            (state (agent-shell--make-state :buffer (current-buffer)))
+            (rendered nil))
+        (cl-letf (((symbol-function 'window-end) (lambda (&rest _) 80))
+                  ((symbol-function 'agent-shell--update-fragment)
+                   (lambda (&rest args) (push (plist-get args :body) rendered))))
+          (dolist (part '("First line\n" "Next line\n" "Final line\n"))
+            (agent-shell--update-streamed-fragment :state state :block-id "a" :reply t :body part)
+            (agent-shell--stream-render-step state))
+          (should (equal rendered '("First line\nNext line\nFinal line\n"))))))))
+
 (ert-deftest agent-shell--on-notification-agent-thought-chunk-batches-continuations-test ()
   "Render a thought's first chunk at once and batch its continuations."
   (with-temp-buffer
@@ -9762,6 +9819,35 @@ and its value returned."
       (when (process-live-p fake-process)
         (delete-process fake-process))
       (kill-buffer buffer))))
+
+(ert-deftest agent-shell-streamed-reply-stays-at-opening-test ()
+  "When output fills a window, leave point visible until the reader jumps."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (setq agent-shell--reply-view 'waiting)
+       ;; Batch Emacs has no redisplay: simulate the pre-edit tail being
+       ;; visible, but the live prompt moving offscreen after the insert.
+       (cl-letf (((symbol-function 'shell-maker--should-auto-scroll-p) #'eobp)
+                 ((symbol-function 'pos-visible-in-window-p) (lambda (&rest _) nil)))
+         (agent-shell--update-fragment
+          :state agent-shell--state :block-id "reply" :streamed-reply t
+          :body (concat "Opening\n" (apply #'concat (make-list 80 "More text\n"))))
+         (should-not (eobp))
+         (let ((top (window-start))
+               (reader (point)))
+           (agent-shell--update-fragment
+            :state agent-shell--state :block-id "reply" :streamed-reply t
+            :append t :body "Final words")
+           (should (= reader (point)))
+           (should (= top (window-start))))
+         (agent-shell-jump-to-latest)
+         (agent-shell--update-fragment
+          :state agent-shell--state :block-id "reply" :streamed-reply t
+          :append t :body " and more")
+         (should (eobp))))
+     :busy t)))
 
 (cl-defun agent-shell-tests--window-start-after-growing-above (&key follow-output)
   "Return the window start before and after output grows above it.

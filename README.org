@@ -1090,6 +1090,10 @@ All of the above settings can be applied on a per-project basis using [[https://
 
 ** Key bindings
 
+While a reply streams, the shell keeps its opening in view. Scroll at
+your own pace. Press =C-<end>= (=agent-shell-jump-to-latest=) to return
+to the prompt and follow new output until you scroll away.
+
 - =RET= - Submits prompt.
 - =M-J= - Iserts newline.
 - =C-c C-c= - Interrupt current agent operation
