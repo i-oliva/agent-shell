@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 1.0.5
+;; Version: 1.0.10
 ;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.21.1"))
 
-(defconst agent-shell--version "1.0.5")
+(defconst agent-shell--version "1.0.10")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -66,6 +66,7 @@
 (require 'agent-shell-anthropic)
 (require 'agent-shell-auggie)
 (require 'agent-shell-block-motion)
+(require 'agent-shell-buffer-list)
 (require 'agent-shell-buffer-name)
 (require 'agent-shell-chat-mode)
 (require 'agent-shell-codebuddy)
@@ -1916,12 +1917,17 @@ handles viewport mode detection, existing shell reuse, and project context."
       (agent-shell--display-buffer shell-buffer))))
 
 ;;;###autoload
-(defun agent-shell-new-shell ()
-  "Start a new agent shell.
+(defun agent-shell-new-shell (&optional arg)
+  "Start a new agent shell, even if others are already open.
 
-Always prompts for agent selection, even if existing shells are available."
-  (interactive)
-  (agent-shell '(4)))
+Skips the agent prompt when `agent-shell-preferred-agent-config' is set,
+unless invoked with \\[universal-argument] prefix ARG."
+  (interactive "P")
+  (if arg
+      (agent-shell--dwim :new-shell t
+                         :config (agent-shell-select-config
+                                  :prompt "Start new agent: "))
+    (agent-shell '(4))))
 
 ;;;###autoload
 (cl-defun agent-shell-new-temp-shell (&key config no-display)
@@ -2449,16 +2455,157 @@ viewport's compose buffer instead (carrying an unsent draft, or empty)."
    (t
     (user-error "Not in an agent-shell buffer"))))
 
-(cl-defun agent-shell--read-shell-buffer (&key prompt buffers force-short-names)
-  "Read an `agent-shell-mode' buffer via `completing-read'.
-Each candidate shows the agent icon, buffer name, status, and
-session title in aligned columns.
+(cl-defun agent-shell--shell-buffer-rows (&key buffers force-short-names)
+  "Return an alist per shell in BUFFERS, with the columns shell lists show.
+
+Each alist has the shell's :buffer, :icon, :name, :status, :title,
+:last-activity-time (see `agent-shell-last-activity-time') and
+:location (its abbreviated `default-directory', without a trailing slash).
 
 The agent-name prefix each buffer name carries (for example
-\"Claude @ \") is stripped from the displayed names to reduce
-clutter when every candidate belongs to the same agent type, or
-when FORCE-SHORT-NAMES is non-nil (which strips each candidate's own prefix
-regardless of whether the candidates share an agent type).
+\"Claude @ \") is stripped from :name to reduce clutter when every
+shell belongs to the same agent type, or when FORCE-SHORT-NAMES is
+non-nil (which strips each shell's own prefix regardless of whether the
+shells share an agent type).
+
+For example, two Claude shells in project \"proj\":
+
+  (((:buffer . #<buffer Claude @ proj: Fix flaky tests>) (:icon . nil)
+    (:name . \"proj\") (:status . \"ready\") (:title . \"Fix flaky tests\")
+    (:last-activity-time . (26935 12345 0 0)) (:location . \"~/src/proj\"))
+   ((:buffer . #<buffer Claude @ proj<2>>) (:icon . nil)
+    (:name . \"proj<2>\") (:status . \"busy\") (:title . \"\")
+    (:last-activity-time . nil) (:location . \"~/src/proj\")))"
+  (let* ((entries (mapcar
+                   (lambda (buffer)
+                     (with-current-buffer buffer
+                       (let ((base-buffer-name
+                              (when (eq agent-shell-buffer-name-format
+                                        'agent-shell-buffer-name-with-title)
+                                (map-elt agent-shell--state :base-buffer-name))))
+                         (list (cons :buffer buffer)
+                               (cons :icon (when agent-shell-show-config-icons
+                                             (agent-shell--config-icon
+                                              :config (map-elt agent-shell--state
+                                                               :agent-config))))
+                               (cons :name (if base-buffer-name
+                                               (replace-regexp-in-string "<[0-9]+>\\'" ""
+                                                                         base-buffer-name)
+                                             (buffer-name buffer)))
+                               (cons :unique-name (or base-buffer-name
+                                                      (buffer-name buffer)))
+                               (cons :agent-identifier
+                                     (map-nested-elt agent-shell--state
+                                                     '(:agent-config :identifier)))
+                               ;; The config's `:buffer-name' is the agent's
+                               ;; display name (e.g. "Claude"), the same value
+                               ;; `agent-shell--format-buffer-name' builds from.
+                               (cons :buffer-name-prefix
+                                     (agent-shell--buffer-name-prefix
+                                      (map-nested-elt agent-shell--state
+                                                      '(:agent-config :buffer-name))))
+                               (cons :status (symbol-name (agent-shell-status)))
+                               (cons :title (or (agent-shell--short-session-title
+                                                 (map-nested-elt agent-shell--state
+                                                                 '(:session :title)))
+                                                ""))
+                               (cons :last-activity-time (agent-shell-last-activity-time))
+                               (cons :location (directory-file-name
+                                                 (abbreviate-file-name default-directory)))))))
+                   buffers))
+         (agent-identifiers (mapcar (lambda (e)
+                                      (map-elt e :agent-identifier))
+                                    entries))
+         (homogeneous (seq-every-p (lambda (id)
+                                     (eq id (seq-first agent-identifiers)))
+                                   agent-identifiers)))
+    (mapcar
+     (lambda (e)
+       ;; Names keep their <N> only when another shell shares both
+       ;; name and title, so the two can still be told apart.
+       (let ((name (if (seq-some (lambda (other)
+                                   (and (not (eq other e))
+                                        (equal (map-elt other :name)
+                                               (map-elt e :name))
+                                        (equal (map-elt other :title)
+                                               (map-elt e :title))))
+                                 entries)
+                       (map-elt e :unique-name)
+                     (map-elt e :name))))
+         (list (cons :buffer (map-elt e :buffer))
+               (cons :icon (map-elt e :icon))
+               (cons :name (if (and (or force-short-names homogeneous)
+                                    (map-elt e :buffer-name-prefix))
+                               (string-remove-prefix (map-elt e :buffer-name-prefix) name)
+                             name))
+               (cons :status (map-elt e :status))
+               (cons :title (map-elt e :title))
+               (cons :last-activity-time (map-elt e :last-activity-time))
+               (cons :location (map-elt e :location)))))
+     entries)))
+
+(cl-defun agent-shell--truncate-location (&key location max-width)
+  "Return LOCATION cut to MAX-WIDTH by dropping its start.
+
+The end of a location is what tells shells apart, so it is kept, as in
+agent-shell-marginalia.
+
+For example:
+
+  (agent-shell--truncate-location
+   :location \"~/src/worktrees/fix-flaky-tests\" :max-width 20)
+    => \"…ees/fix-flaky-tests\""
+  (if (> (string-width location) max-width)
+      (concat "…" (substring location (- (length location) (1- max-width))))
+    location))
+
+(defun agent-shell--format-relative-time (time)
+  "Return how long ago TIME was, in its largest whole unit, or nil if TIME is.
+
+Under a minute is \"now\".  Months are 30 days and years 365.
+
+For example, with TIME 3 minutes ago:
+
+  (agent-shell--format-relative-time time)
+    => \"3m\"
+
+and with TIME 2 hours and 50 minutes ago => \"2h\"."
+  (when time
+    (let ((seconds (float-time (time-subtract nil time))))
+      (seq-some (lambda (unit)
+                  (when (< seconds (nth 1 unit))
+                    (if (nth 2 unit)
+                        (format "%d%s" (/ seconds (nth 2 unit)) (nth 0 unit))
+                      (nth 0 unit))))
+                `(("now" 60 nil)
+                  ("m" 3600 60)
+                  ("h" 86400 3600)
+                  ("d" 604800 86400)
+                  ("w" 2592000 604800)
+                  ("mo" 31536000 2592000)
+                  ("y" ,1.0e+INF 31536000))))))
+
+(defun agent-shell--status-face (status)
+  "Return the face shell lists show STATUS in.
+
+For example:
+
+  (agent-shell--status-face \"busy\")
+    => agent-shell-warning"
+  (pcase status
+    ("busy" 'agent-shell-warning)
+    ("blocked" 'agent-shell-error)
+    ("failed" 'agent-shell-error)
+    (_ 'agent-shell-success)))
+
+(cl-defun agent-shell--read-shell-buffer (&key prompt buffers force-short-names)
+  "Read an `agent-shell-mode' buffer via `completing-read'.
+Each candidate shows the agent icon, buffer name, status, time since
+last activity, session title and location in aligned columns (see
+`agent-shell--shell-buffer-rows', which FORCE-SHORT-NAMES is passed
+to).  All but the icon can be matched.
+Locations sit flush with the window's right edge, cut to a third of its
+width (see `agent-shell--truncate-location').
 
 PROMPT is the prompt string (defaults to \"Agent shell buffer: \").
 BUFFERS is the list of buffers to choose from, defaulting to
@@ -2466,82 +2613,56 @@ BUFFERS is the list of buffers to choose from, defaulting to
 
 Returns the chosen shell buffer.  Signals a `user-error' when no
 buffers are available or nothing was selected."
-  (let* ((entries (mapcar
-                   (lambda (buffer)
-                     (with-current-buffer buffer
-                       (list (cons :buffer buffer)
-                             (cons :icon (when agent-shell-show-config-icons
-                                           (agent-shell--config-icon
-                                            :config (map-elt agent-shell--state
-                                                             :agent-config))))
-                             ;; Titled names list their base; the title has
-                             ;; its own column.
-                             (cons :name (or (when (eq agent-shell-buffer-name-format
-                                                       'agent-shell-buffer-name-with-title)
-                                               (map-elt agent-shell--state :base-buffer-name))
-                                             (buffer-name buffer)))
-                             (cons :agent-identifier
-                                   (map-nested-elt agent-shell--state
-                                                   '(:agent-config :identifier)))
-                             ;; The config's `:buffer-name' is the agent's
-                             ;; display name (e.g. "Claude"), the same value
-                             ;; `agent-shell--format-buffer-name' builds from.
-                             (cons :buffer-name-prefix
-                                   (agent-shell--buffer-name-prefix
-                                    (map-nested-elt agent-shell--state
-                                                    '(:agent-config :buffer-name))))
-                             (cons :status (symbol-name (agent-shell-status)))
-                             (cons :title (or (agent-shell--short-session-title
-                                               (map-nested-elt agent-shell--state
-                                                               '(:session :title)))
-                                              "")))))
-                   (or buffers
-                       (agent-shell-buffers)
-                       (user-error "No agent-shell buffers"))))
-         ;; Strip each candidate's agent-name prefix (e.g. "Claude @ ")
-         ;; from the displayed buffer name when SHORTENED is requested or every
-         ;; candidate is the same agent type, so only the distinguishing part
-         ;; remains.
-         (agent-identifiers (mapcar (lambda (e)
-                                      (map-elt e :agent-identifier))
-                                    entries))
-         (homogeneous (seq-every-p (lambda (id)
-                                     (eq id (seq-first agent-identifiers)))
-                                   agent-identifiers))
-         (display-name (lambda (e)
-                         (if (and (or force-short-names homogeneous)
-                                  (map-elt e :buffer-name-prefix))
-                             (string-remove-prefix (map-elt e :buffer-name-prefix)
-                                                   (map-elt e :name))
-                           (map-elt e :name))))
-         (name-width (apply #'max (mapcar (lambda (e)
-                                            (length (funcall display-name e)))
-                                          entries)))
-         (status-width (apply #'max (mapcar (lambda (e)
-                                              (length (map-elt e :status)))
-                                            entries)))
+  (let* ((rows (agent-shell--shell-buffer-rows
+                :buffers (or buffers
+                             (agent-shell-buffers)
+                             (user-error "No agent-shell buffers"))
+                :force-short-names force-short-names))
+         (name-width (apply #'max (mapcar (lambda (row)
+                                            (length (map-elt row :name)))
+                                          rows)))
+         (status-width (apply #'max (mapcar (lambda (row)
+                                              (length (map-elt row :status)))
+                                            rows)))
+         (actives (mapcar (lambda (row)
+                            (or (agent-shell--format-relative-time
+                                 (map-elt row :last-activity-time))
+                                ""))
+                          rows))
+         (active-width (apply #'max (mapcar #'length actives)))
          ;; Stash the icon as a text property so it can be supplied as an
          ;; affixation prefix later; this keeps the icon out of the candidate
          ;; text so `completing-read' matching doesn't see the leading space.
-         (choices (mapcar
-                   (lambda (e)
+         (choices (seq-mapn
+                   (lambda (row active)
                      (cons (propertize
                             (concat
-                             (string-pad (propertize (funcall display-name e)
+                             (string-pad (propertize (map-elt row :name)
                                                      'face 'agent-shell-buffer-name)
                                          (1+ name-width))
-                             (string-pad (propertize (map-elt e :status)
-                                                     'face (pcase (map-elt e :status)
-                                                             ("busy" 'agent-shell-warning)
-                                                             ("blocked" 'agent-shell-error)
-                                                             ("failed" 'agent-shell-error)
-                                                             (_ 'agent-shell-success)))
+                             (string-pad (propertize (map-elt row :status)
+                                                     'face (agent-shell--status-face
+                                                            (map-elt row :status)))
                                          (1+ status-width))
-                             (propertize (map-elt e :title)
-                                         'face 'agent-shell-session-title))
-                            'agent-shell--icon (map-elt e :icon))
-                           (map-elt e :buffer)))
-                   entries))
+                             (when (> active-width 0)
+                               (concat (propertize (string-pad active active-width nil t)
+                                                   'face 'agent-shell-session-date)
+                                       " "))
+                             (propertize (map-elt row :title)
+                                         'face 'agent-shell-session-title)
+                             " "
+                             (let ((location (agent-shell--truncate-location
+                                              :location (map-elt row :location)
+                                              :max-width (/ (window-width (minibuffer-window)) 3))))
+                               ;; Flush with the window's right edge.
+                               (concat (propertize " " 'display
+                                                   `(space :align-to
+                                                           (- right ,(1+ (string-width location)))))
+                                       (propertize location
+                                                   'face 'agent-shell-session-directory))))
+                            'agent-shell--icon (map-elt row :icon))
+                           (map-elt row :buffer)))
+                   rows actives))
          ;; Bind `this-command' so completion frameworks don't append
          ;; "(nil)" to each candidate (see `agent-shell--prompt-select-session').
          (this-command 'agent-shell--read-shell-buffer)
@@ -2962,20 +3083,8 @@ behind.  Signals a `user-error' when point is not on a link."
         (message "Link copied: %s" url))
     (user-error "No link at point")))
 
-(defun agent-shell-copy-source-block-at-point (&optional pos)
-  "Copy the rendered fenced code block body at POS (or point) to the kill ring.
-
-Copies the code without its fences or language label, from anywhere in
-the block, its label and padding included.  Signals a `user-error' when
-point is not on a rendered code block."
-  (declare (modes agent-shell-mode
-                  agent-shell-viewport-view-mode))
-  (interactive)
-  (if-let* ((body (agent-shell-markdown-source-block-at-point pos)))
-      (progn
-        (kill-new body)
-        (message "Code block copied"))
-    (user-error "No code block at point")))
+(define-obsolete-function-alias 'agent-shell-copy-source-block-at-point
+  #'agent-shell-markdown-copy-source-block-at-point "1.0.10")
 
 (defun agent-shell-copy-dwim ()
   "Copy the region, or the rendered markdown element at point.
@@ -2985,7 +3094,7 @@ innermost element at point, checked in this order:
 
   - Link: see `agent-shell-copy-link-url-at-point'.
   - Table cell: see `agent-shell-markdown-copy-table-cell-at-point'.
-  - Code block body: see `agent-shell-copy-source-block-at-point'.
+  - Code block body: see `agent-shell-markdown-copy-source-block-at-point'.
   - Blockquote: see `agent-shell-markdown-copy-blockquote-at-point'.
 
 Falls back to `kill-ring-save' when point is on none of them.
@@ -3003,7 +3112,7 @@ For example, with point on \"docs\" in a table cell rendered from
    ((agent-shell-markdown-table-cell-at-point)
     (agent-shell-markdown-copy-table-cell-at-point))
    ((agent-shell-markdown-source-block-at-point)
-    (agent-shell-copy-source-block-at-point))
+    (agent-shell-markdown-copy-source-block-at-point))
    ((agent-shell-markdown-blockquote-at-point)
     (agent-shell-markdown-copy-blockquote-at-point))
    (t
@@ -4565,8 +4674,7 @@ Clears STATE's `:expanded-activity-group'."
          (agent-shell-experimental--on-session-push-request
           :state state
           :acp-request acp-request))
-        ((and (equal (map-elt acp-request 'method) "elicitation/create")
-              agent-shell-elicitation--experimental-feature-enabled)
+        ((equal (map-elt acp-request 'method) "elicitation/create")
          (agent-shell-elicitation--on-create-request
           :state state
           :acp-request acp-request))
@@ -5759,7 +5867,7 @@ so LABEL is used verbatim (see the BOXED argument of
                   (list 'cursor-sensor-functions
                         (list (lambda (_window _old-pos action)
                                 (when (eq action 'entered)
-                                  (message "Press RET to %s" hint)))))))))
+                                  (agent-shell--echo "Press RET to %s" hint)))))))))
 
 (defun agent-shell--buffer-name-prefix (agent-name)
   "Return the prefix a buffer name for AGENT-NAME places before the project.
@@ -5839,9 +5947,9 @@ own banner, passing along their shell-maker config."
    ;; Align bullets with the welcome text.
    (let ((agent-shell-markdown-list-line-prefix (make-string 7 ?\s)))
      (agent-shell-markdown-convert
-      "- `2026-11-19` [agent-shell 0.98 updates](https://xenodium.com/agent-shell-0-98-updates){tracking-label=\"(new)\"}
-- `2026-10-13` [agent-shell 0.87 updates](https://xenodium.com/agent-shell-0-87-updates){tracking-label=\"(new)\"}
-- `2026-09-22` [agent-shell 0.78 updates](https://xenodium.com/agent-shell-0-78-updates)"
+      "- `2026-12-19` [agent-shell 1.0](https://xenodium.com/agent-shell-1-0){tracking-label=\"(new)\"}
+- `2026-11-19` [agent-shell 0.98 updates](https://xenodium.com/agent-shell-0-98-updates){tracking-label=\"(new)\"}
+- `2026-10-13` [agent-shell 0.87 updates](https://xenodium.com/agent-shell-0-87-updates){tracking-label=\"(new)\"}"
       :tracking-file (locate-user-emacs-file "agent-shell/markdown-links.eld")))
    "\n\n"
    "       FUNDING\n\n"
@@ -6022,6 +6130,8 @@ variable (see makunbound)"))
                 #'agent-shell--render-markdown nil t)
       (agent-shell-completion--setup)
       (add-hook 'post-self-insert-hook #'agent-shell--continue-list-item nil t)
+      (add-hook 'post-command-hook
+                #'agent-shell-markdown--handle-point-in-table nil t)
       (agent-shell--enable-dnd)
       (yank-media-handler "image/.*" #'agent-shell--yank-media-image)
       (agent-shell--setup-modeline)
@@ -8310,7 +8420,7 @@ Must provide ON-INITIATED (lambda ())."
                             (version . ,agent-shell--version))
              :read-text-file-capability agent-shell-text-file-capabilities
              :write-text-file-capability agent-shell-text-file-capabilities
-             :elicitation-form-capability agent-shell-elicitation--experimental-feature-enabled)
+             :elicitation-form-capability t)
    :on-success (lambda (acp-response)
                  (with-current-buffer shell-buffer
                    (let ((acp-session-capabilities (or (map-elt acp-response 'sessionCapabilities)
@@ -11645,8 +11755,8 @@ CHAR and OPTION are used for cursor sensor messages."
                            (list (lambda (_window _old-pos sensor-action)
                                    (when (eq sensor-action 'entered)
                                      (if char
-                                         (message "Press RET or %s to %s" char option)
-                                       (message "Press RET to %s" option)))))
+                                         (agent-shell--echo "Press RET or %s to %s" char option)
+                                       (agent-shell--echo "Press RET to %s" option)))))
                            button)))
     button))
 

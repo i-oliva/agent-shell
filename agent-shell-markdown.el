@@ -184,19 +184,31 @@ a whole table, which is what face-remapping setups such as
   :group 'agent-shell-markdown)
 
 (defface agent-shell-markdown-table-border
-  '((t :inherit (agent-shell-markdown-table font-lock-comment-face)))
+  '((t :inherit (agent-shell-markdown-table shadow)))
   "Face for table borders (pipes and dashes).
 Inherits `agent-shell-markdown-table' first, so a font pinned through
-it wins over one a theme sets on `font-lock-comment-face', which
-supplies the colour.  Otherwise, with `agent-shell-markdown-table'
-remapped to `fixed-pitch', borders would render in the comment font
-while cells render in the fixed-pitch one, and a separator row of
-`─' would overshoot the columns below it."
+it wins over one set on `shadow', which supplies the colour.
+Otherwise, with `agent-shell-markdown-table' remapped to `fixed-pitch',
+borders would render in another font than cells, and a separator row
+of `─' would miss the columns below it.
+
+Takes its colour from `shadow' rather than `font-lock-comment-face', as
+configs often set a font on the latter (`set-face-attribute' with
+:font), which pins an absolute height.  Borders would then not scale
+with `text-scale-adjust' while cells do, leaving separator rows short."
   :group 'agent-shell-markdown)
 
 (defface agent-shell-markdown-table-zebra
   '((t :inherit (lazy-highlight agent-shell-markdown-table)))
   "Face for alternating (zebra) data rows in tables."
+  :group 'agent-shell-markdown)
+
+(defface agent-shell-markdown-table-active-cell
+  '((t :inherit highlight))
+  "Face for the table cell at point.
+Layered over the cell's own faces by an overlay, from pipe to pipe on
+every line of its row.  Colours only: a bolder weight or another font
+would change the cell's width and misalign the table's right edge."
   :group 'agent-shell-markdown)
 
 (defface agent-shell-markdown-source-block
@@ -1659,6 +1671,9 @@ For example, the buffer \"see ![logo](logo.png)\" becomes
                        (image-keymap (agent-shell-markdown--make-ret-binding-map
                                       open-action)))
                   (put-text-property markup-start end 'display image)
+                  ;; So a preview standing alone on its line gets spaced
+                  ;; off its neighbours (see `--pad-previews').
+                  (put-text-property markup-start end 'agent-shell-markdown-preview t)
                   (when document
                     ;; So a reset knows which setting it goes back to.
                     (put-text-property markup-start end
@@ -1804,7 +1819,9 @@ renders the image in place of that text, and one containing just
                  (agent-shell-markdown--displayed-window-width))
                 (add-text-properties path-start path-end
                                      '(agent-shell-markdown-frozen t
-                                                                   rear-nonsticky (agent-shell-markdown-frozen))))
+                                                                   agent-shell-markdown-preview t
+                                                                   rear-nonsticky (agent-shell-markdown-frozen
+                                                                                   agent-shell-markdown-preview))))
               ;; Nothing to show in place, but a path standing on a line of
               ;; its own names a file to open all the same.
               (when resolved
@@ -1904,6 +1921,76 @@ For example, 2 returns \"▌ ▌ \" in face `agent-shell-markdown-blockquote'."
   (propertize (apply #'concat (make-list depth "▌ "))
               'face 'agent-shell-markdown-blockquote))
 
+(defvar-keymap agent-shell-markdown--source-block-map
+  :doc "Keymap active over a rendered code block, its label aside."
+  "RET" #'agent-shell-markdown-copy-source-block-at-point)
+
+(defun agent-shell-markdown-copy-source-block-at-point (&optional pos)
+  "Copy the body of the code block at POS (or point) to the kill ring.
+Copies it as `agent-shell-markdown-source-block-at-point' returns it.
+Signals a `user-error' when point is not in a rendered code block."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
+  (interactive)
+  (if-let* ((body (agent-shell-markdown-source-block-at-point pos)))
+      (progn
+        (kill-new body)
+        (message "Code block copied"))
+    (user-error "No code block at point")))
+
+(defun agent-shell-markdown--source-block-hint (_window _old-pos sensor-action)
+  "Echo the key copying a code block as the cursor enters one.
+
+A `cursor-sensor-functions' entry, so SENSOR-ACTION is `entered' or
+`left'.  Named rather than a closure so every line of a block carries
+the same function, and moving between them doesn't echo again.
+
+For example, entering a code block echoes \"Press RET to copy block\"."
+  (when-let* (((eq sensor-action 'entered))
+              (hint (agent-shell-markdown--action-hint
+                     :action #'agent-shell-markdown-copy-source-block-at-point
+                     :keymap agent-shell-markdown--source-block-map
+                     :verb "copy block")))
+    (agent-shell-markdown--echo-hint hint)))
+
+(cl-defun agent-shell-markdown--tag-source-block (&key start end)
+  "Make the rendered code block across [START, END) copy its body on RET.
+
+Binds `agent-shell-markdown--source-block-map' and echoes its key on
+entry wherever nothing (the label, say) binds keys of its own, padding
+lines included.  A click only moves point, the label's aside.
+
+For example, tagging a block rendered from \"```elisp\\n(foo)\\n```\"
+leaves its \"elisp ⧉\" label copying on RET or a click, and RET
+anywhere else in the block copying \"(foo)\"."
+  (agent-shell-markdown--put-keys
+   :start start :end end
+   :keymap agent-shell-markdown--source-block-map
+   :hint #'agent-shell-markdown--source-block-hint))
+
+(cl-defun agent-shell-markdown--put-keys (&key start end keymap hint)
+  "Bind KEYMAP and echo HINT across [START, END), where nothing else does.
+
+Skips whatever already binds keys of its own (a link, a code block's
+label), leaving its keys and hint in place.  HINT is a named
+`cursor-sensor-functions' function, so every span carrying it counts as
+one and moving between them doesn't echo again.  Both properties are
+marked rear-nonsticky, so text typed after the span inherits neither.
+
+For example, over the line \"> see docs\\n\", where `docs' renders a
+link, KEYMAP `agent-shell-markdown--blockquote-map' leaves `docs'
+opening its URL on RET and the rest of the line copying the quote."
+  (let ((pos start))
+    (while (< pos end)
+      (let ((next (next-single-property-change pos 'keymap nil end)))
+        (unless (get-text-property pos 'keymap)
+          (add-text-properties pos next
+                               (list 'keymap keymap
+                                     'cursor-sensor-functions (list hint))))
+        (setq pos next))))
+  (dolist (property '(keymap cursor-sensor-functions))
+    (agent-shell-markdown--add-rear-nonsticky start end property)))
+
 (defvar-keymap agent-shell-markdown--blockquote-map
   :doc "Keymap active over a rendered blockquote."
   "RET" #'agent-shell-markdown-copy-blockquote-at-point)
@@ -1921,7 +2008,7 @@ For example, entering a quote echoes \"Press RET to copy quote\"."
                      :action #'agent-shell-markdown-copy-blockquote-at-point
                      :keymap agent-shell-markdown--blockquote-map
                      :verb "copy quote")))
-    (message "%s" hint)))
+    (agent-shell-markdown--echo-hint hint)))
 
 (cl-defun agent-shell-markdown--tag-blockquote (&key start end)
   "Mark [START, END) as part of a rendered blockquote.
@@ -1935,19 +2022,12 @@ For example, tagging the line \"> see docs\\n\", where `docs' renders
 a link, leaves `docs' opening its URL on RET and the rest of the line
 copying the quote."
   (put-text-property start end 'agent-shell-markdown-blockquote-rendered t)
-  (let ((pos start))
-    (while (< pos end)
-      (let ((next (next-single-property-change pos 'keymap nil end)))
-        (unless (get-text-property pos 'keymap)
-          (add-text-properties pos next
-                               (list 'keymap agent-shell-markdown--blockquote-map
-                                     'cursor-sensor-functions
-                                     '(agent-shell-markdown--blockquote-hint))))
-        (setq pos next))))
-  (dolist (property '(agent-shell-markdown-blockquote-rendered
-                      keymap
-                      cursor-sensor-functions))
-    (agent-shell-markdown--add-rear-nonsticky start end property)))
+  (agent-shell-markdown--add-rear-nonsticky
+   start end 'agent-shell-markdown-blockquote-rendered)
+  (agent-shell-markdown--put-keys
+   :start start :end end
+   :keymap agent-shell-markdown--blockquote-map
+   :hint #'agent-shell-markdown--blockquote-hint))
 
 (defun agent-shell-markdown--blockquote-range (position)
   "Return the range of the rendered blockquote holding POSITION, or nil.
@@ -2268,9 +2348,9 @@ with `emacs-lisp-mode' face properties on the body and a
             ;; panel bg face so its line renders as a tinted blank line.
             ;; RET or mouse-1 on the label kills the body to the kill
             ;; ring.  `content-start' uses insertion-type t so it stays
-            ;; AFTER the inserted prefix, giving the kill-action a
-            ;; stable pointer to body content even though `body-start'
-            ;; itself collapses to the leading vpad's first char.
+            ;; AFTER the inserted prefix, giving a stable pointer to body
+            ;; content even though `body-start' itself collapses to the
+            ;; leading vpad's first char.
             ;; After insertion we carry the body's caller-set properties
             ;; (`invisible', agent-shell-ui block/section markers,
             ;; `read-only', etc.) onto the inserted chars — propertize'd
@@ -2287,26 +2367,8 @@ with `emacs-lisp-mode' face properties on the body and a
                                         "⧉"
                                         'agent-shell-markdown-source-block-copy t)))
                    (content-start (copy-marker (marker-position body-start) t))
-                   (kill-action (lambda ()
-                                  (interactive)
-                                  ;; Locate the body by text property in
-                                  ;; the current buffer so copy works in
-                                  ;; any buffer that received a propertized
-                                  ;; copy of the rendered block (e.g. the
-                                  ;; viewport).
-                                  (when-let* ((start (next-single-property-change
-                                                      (point)
-                                                      'agent-shell-markdown-source-block-body))
-                                              ((get-text-property
-                                                start
-                                                'agent-shell-markdown-source-block-body))
-                                              (end (next-single-property-change
-                                                    start
-                                                    'agent-shell-markdown-source-block-body)))
-                                    (kill-new (buffer-substring-no-properties start end))
-                                    (message "Code block copied"))))
                    (label-map (agent-shell-markdown--make-ret-binding-map
-                               kill-action))
+                               #'agent-shell-markdown-copy-source-block-at-point))
                    (vpad-line (propertize "\n"
                                           'face 'agent-shell-markdown-source-block
                                           'line-prefix prefix
@@ -2318,12 +2380,13 @@ with `emacs-lisp-mode' face properties on the body and a
                            label-text
                            'face 'agent-shell-markdown-source-block-language
                            'pointer 'hand
+                           'help-echo "Copy block"
                            'keymap label-map
                            'cursor-sensor-functions
                            (agent-shell-markdown--make-hint-sensor
                             (lambda ()
                               (agent-shell-markdown--action-hint
-                               :action kill-action
+                               :action #'agent-shell-markdown-copy-source-block-at-point
                                :keymap label-map
                                :verb "copy")))
                            'agent-shell-markdown-frozen t
@@ -2389,7 +2452,10 @@ with `emacs-lisp-mode' face properties on the body and a
                 ;; Lets framing keep the quote's bars running through
                 ;; the gaps it inserts around the panel (see
                 ;; `agent-shell-markdown--frame-block').
-                (unless (zerop blockquote-depth)
+                (if (zerop blockquote-depth)
+                    (agent-shell-markdown--tag-source-block
+                     :start (marker-position body-start)
+                     :end panel-bottom)
                   (put-text-property (marker-position body-start) panel-bottom
                                      'agent-shell-markdown-blockquote-depth
                                      blockquote-depth)
@@ -2530,6 +2596,27 @@ glyph."
     (when carried
       (add-text-properties start (point) carried))))
 
+(defun agent-shell-markdown--list-prefix-width (start content-start)
+  "Return the pixel width before CONTENT-START in a rendered list item.
+START is the beginning of the list line, including any nesting indent.
+
+For example, for the rendered line \"• Item\" with CONTENT-START at
+\"Item\", returns the width of `agent-shell-markdown-list-line-prefix'
+followed by \"• \", which is 60 with the default 4-space prefix and a
+10-pixel monospace font."
+  (let ((indent (concat agent-shell-markdown-list-line-prefix
+                        (buffer-substring start content-start)))
+        (remapping face-remapping-alist)
+        (tabs tab-width))
+    (agent-shell-with-work-buffer
+      (setq-local face-remapping-alist remapping)
+      (setq-local tab-width tabs)
+      (insert indent)
+      (remove-text-properties
+       (point-min) (point-max)
+       '(line-prefix nil wrap-prefix nil invisible nil))
+      (car (buffer-text-pixel-size nil nil t)))))
+
 (cl-defun agent-shell-markdown--render-list-line
     (&key line-start line-end indent-width marker-start marker-end
           content-start)
@@ -2539,8 +2626,8 @@ The marker is replaced with its glyph as real buffer text (so a
 plain copy yields the rendered bullet / checkbox, like the other
 renderers); the original markdown is stashed on
 `agent-shell-markdown-source' for `agent-shell-copy-as-markdown'.
-An ordered `N.' keeps its number.  A display-only `line-prefix'
-adds the base indent, and the line is tagged
+An ordered `N.' keeps its number.  Display prefixes add the base
+indent and align wrapped lines under the item text.  The line is tagged
 `agent-shell-markdown-list-rendered' so `--pad-rendered-blocks'
 frames it.  A checked task item's text gets
 `agent-shell-markdown-list-done'.
@@ -2588,19 +2675,33 @@ reconstructing to `- [x] Done'."
                      agent-shell-markdown-list-checkbox-checked)))
         ;; Replace the whole `- [ ]' run (marker, gap, box) with one glyph.
         (agent-shell-markdown--replace-list-marker
-         marker-start (+ content-start 3) glyph)
-        (unless (equal checkbox " ")
-          (save-excursion
-            (goto-char (+ marker-start (length glyph)))
-            (skip-chars-forward " \t" (marker-position content-end))
-            (add-face-text-property (point) (marker-position content-end)
-                                    'agent-shell-markdown-list-done)))))
+         marker-start (+ content-start 3) glyph)))
      (t
       (agent-shell-markdown--replace-list-marker
        marker-start marker-end
        (agent-shell-markdown--list-bullet (/ indent-width 2)))))
-    (put-text-property line-start (marker-position end)
-                       'line-prefix agent-shell-markdown-list-line-prefix)
+    ;; The glyph replacement leaves point after the glyph.
+    (let ((gap-start (if ordered marker-end (point))))
+      (save-excursion
+        (goto-char gap-start)
+        (skip-chars-forward " \t" content-end)
+        (when (and checkbox (not (equal checkbox " ")))
+          (add-face-text-property (point) content-end
+                                  'agent-shell-markdown-list-done))
+        ;; In units of the buffer's font width, which unlike pixels
+        ;; follow `text-scale-adjust'.
+        (let ((width (/ (float (agent-shell-markdown--list-prefix-width
+                                line-start (point)))
+                        (default-font-width))))
+          ;; Font lock may change the marker or gap face after rendering.
+          (put-text-property gap-start (point)
+                             'display `(space :align-to (,width . width)))
+          (add-text-properties
+           line-start end
+           (list 'line-prefix agent-shell-markdown-list-line-prefix
+                 ;; A prefix string uses the default face, even on a wrapped link.
+                 'wrap-prefix (propertize " " 'display
+                                          `(space :width (,width . width))))))))
     (when source
       (put-text-property line-start (marker-position content-end)
                          'agent-shell-markdown-source source))
@@ -3061,7 +3162,9 @@ bottom gap waits until no further row / item can fold in, and a list
 directly under a bold numbered line like `**1. Step**' hangs off it
 without a top gap.  Runs of such lines flush against prose get blank
 lines of their own (see
-`agent-shell-markdown--pad-bold-list-lookalikes').  See
+`agent-shell-markdown--pad-bold-list-lookalikes'), as do image and
+document previews standing alone on their lines (see
+`agent-shell-markdown--pad-previews').  See
 `agent-shell-markdown--frame-block' for the per-side rules.
 
 For example, a block the agent emitted flush against the text on
@@ -3100,7 +3203,81 @@ gains a blank line above and below it:
      #'agent-shell-markdown--bold-list-lookalike-p)
     ;; After lists, so a step below a list finds the list's bottom gap
     ;; already in place.
-    (agent-shell-markdown--pad-bold-list-lookalikes start)))
+    (agent-shell-markdown--pad-bold-list-lookalikes start)
+    (agent-shell-markdown--pad-previews start)))
+
+(defun agent-shell-markdown--preview-line-p (pos)
+  "Return non-nil when the line holding POS is an image or document preview.
+That is, a line holding nothing but one rendered preview (tagged
+`agent-shell-markdown-preview') and blanks.
+
+For example, a line holding just a rendered `/tmp/a.png' is a preview
+line, while \"see ![logo](logo.png) here\" is not."
+  (save-excursion
+    (goto-char pos)
+    (beginning-of-line)
+    (skip-chars-forward " \t")
+    (and (get-text-property (point) 'agent-shell-markdown-preview)
+         (progn
+           (goto-char (next-single-property-change
+                       (point) 'agent-shell-markdown-preview nil
+                       (line-end-position)))
+           (looking-at-p "[ \t]*$")))))
+
+(defun agent-shell-markdown--pad-previews (&optional start)
+  "Space each preview line off its neighbours with a single blank line.
+
+Scans from START, or `point-min' when nil.
+
+A preview line (see `agent-shell-markdown--preview-line-p') flush
+against another line gains a blank line on that side (see
+`agent-shell-markdown--insert-block-padding').  A side that is already
+blank is left alone, so two previews in a row share a single blank
+line between them.  As for other rendered blocks, the gap below waits
+until the next line has started streaming in.
+
+For example:
+
+  Here they are:
+  /tmp/a.png
+  /tmp/b.pdf
+  Done.
+
+renders as:
+
+  Here they are:
+
+  [image of a.png]
+
+  [first page of b.pdf]
+
+  Done."
+  (let ((inhibit-field-text-motion t)
+        (pos (or start (point-min))))
+    (save-excursion
+      (while (setq pos (text-property-any pos (point-max)
+                                          'agent-shell-markdown-preview t))
+        (goto-char pos)
+        (let ((line-end (copy-marker (line-end-position))))
+          (when (agent-shell-markdown--preview-line-p pos)
+            ;; Each gap goes in at a line's own newline, rather than
+            ;; ahead of a preview, so it carries none of the preview's
+            ;; properties.  Bottom first, which leaves POS valid for
+            ;; the top.
+            (when (and (< (1+ line-end) (point-max))
+                       (not (agent-shell-markdown--blank-line-at-p
+                             (1+ line-end))))
+              (goto-char line-end)
+              (agent-shell-markdown--insert-block-padding))
+            (goto-char pos)
+            (when-let* ((line-start (line-beginning-position))
+                        ((> line-start (point-min)))
+                        ((not (agent-shell-markdown--blank-line-at-p
+                               (1- line-start)))))
+              (goto-char (1- line-start))
+              (agent-shell-markdown--insert-block-padding)))
+          (setq pos (marker-position line-end))
+          (set-marker line-end nil))))))
 
 (defun agent-shell-markdown--separate-source-blocks (&optional start)
   "Insert a blank line between rendered source blocks that touch.
@@ -4136,6 +4313,37 @@ allocated narrower than its natural total, see
             (setq col (1+ col))))))
     min-widths))
 
+(defvar-keymap agent-shell-markdown--table-cell-map
+  :doc "Keymap active over a rendered table cell."
+  "RET" #'agent-shell-markdown-copy-table-cell-at-point)
+
+(cl-defun agent-shell-markdown--tag-table (&key start end)
+  "Make the rendered table across [START, END) copy cells on RET.
+
+Binds `agent-shell-markdown--table-cell-map' on its cells, borders left
+alone, wherever nothing inside a cell (a link, say) binds keys of its
+own.  A click only moves point, as on any other text.
+
+The span's `rear-nonsticky' was replaced by the table's own, so this
+also marks these properties rear-nonsticky again, which is what stops
+a link's hint at its last character rather than one position past it.
+
+For example, tagging the row `│ a │ docs │', `docs' rendering a link,
+leaves `docs' opening its URL on RET and the rest of the row copying
+the cell under point."
+  (let ((pos start))
+    (while (< pos end)
+      (let ((next (min (next-single-property-change pos 'keymap nil end)
+                       (next-single-property-change
+                        pos 'agent-shell-markdown-table-cell nil end))))
+        (when (and (get-text-property pos 'agent-shell-markdown-table-cell)
+                   (not (get-text-property pos 'keymap)))
+          (add-text-properties pos next
+                               (list 'keymap agent-shell-markdown--table-cell-map)))
+        (setq pos next))))
+  (dolist (property '(keymap cursor-sensor-functions))
+    (agent-shell-markdown--add-rear-nonsticky start end property)))
+
 (defun agent-shell-markdown--render-table (table)
   "Render TABLE by replacing [:start, :end] with the rendered :source.
 
@@ -4194,13 +4402,7 @@ rendered region from inheriting either of our two properties."
       ;; follow-up pass and would otherwise render mostly greyed out.
       (agent-shell-markdown--mirror-face-to-font-lock-face table-start end)
       (put-text-property table-start end 'fontified t)
-      ;; A table echoes no hint of its own, but the blanket
-      ;; `rear-nonsticky' above replaced what a link rendered inside a
-      ;; cell left there.  Re-adding `cursor-sensor-functions' is what
-      ;; stops that link's hint at its last character, rather than
-      ;; answering one position past it.
-      (agent-shell-markdown--add-rear-nonsticky
-       table-start end 'cursor-sensor-functions))))
+      (agent-shell-markdown--tag-table :start table-start :end end))))
 
 (defun agent-shell-markdown-rerender-tables ()
   "Re-lay out tables whose stored width no longer matches the display.
@@ -5237,6 +5439,123 @@ Signals a `user-error' when point is not in a rendered table cell."
         (message "Table cell copied"))
     (user-error "No table cell at point")))
 
+(defvar-local agent-shell-markdown--active-table-cell-overlays nil
+  "Overlays highlighting the table cell at point.
+Kept by `agent-shell-markdown--highlight-table-cell-at-point'.")
+
+(defun agent-shell-markdown--handle-point-in-table ()
+  "Highlight the table cell at point, echoing the key copying it.
+
+Highlights through `agent-shell-markdown--highlight-table-cell-at-point',
+and echoes each time point lands on another cell, unless what's at
+point binds keys of its own (a link, say) and echoes its own hint.
+
+For example, TAB from cell `A' to cell `B' highlights `B' and echoes
+\"Press RET to copy cell\"."
+  (let ((overlays agent-shell-markdown--active-table-cell-overlays))
+    (agent-shell-markdown--highlight-table-cell-at-point)
+    (when-let* ((agent-shell-markdown--active-table-cell-overlays)
+                ((not (eq overlays
+                          agent-shell-markdown--active-table-cell-overlays)))
+                ((eq (get-text-property (point) 'keymap)
+                     agent-shell-markdown--table-cell-map))
+                (hint (agent-shell-markdown--action-hint
+                       :action #'agent-shell-markdown-copy-table-cell-at-point
+                       :keymap agent-shell-markdown--table-cell-map
+                       :verb "copy cell")))
+      (agent-shell-markdown--echo-hint hint))))
+
+(defun agent-shell-markdown--highlight-table-cell-at-point ()
+  "Highlight the table cell at point, if any.
+
+Highlights a cell styled as `agent-shell-markdown-table-active-cell'."
+  (let ((ranges (agent-shell-markdown--table-cell-ranges (point)))
+        (overlays agent-shell-markdown--active-table-cell-overlays))
+    (unless (and (equal ranges
+                        (seq-map (lambda (overlay)
+                                   (cons (overlay-start overlay)
+                                         (overlay-end overlay)))
+                                 overlays))
+                 (seq-every-p (lambda (overlay)
+                                (eq (overlay-get overlay 'window)
+                                    (selected-window)))
+                              overlays))
+      (seq-do #'delete-overlay overlays)
+      (setq agent-shell-markdown--active-table-cell-overlays
+            (seq-map (lambda (range)
+                       (let ((overlay (make-overlay (car range) (cdr range))))
+                         (overlay-put overlay 'face
+                                      'agent-shell-markdown-table-active-cell)
+                         (overlay-put overlay 'window (selected-window))
+                         (overlay-put overlay 'evaporate t)
+                         overlay))
+                     ranges)))))
+
+(defun agent-shell-markdown--table-cell-ranges (position)
+  "Return the (START . END) ranges of the table cell at POSITION.
+Nil when POSITION isn't in a rendered table cell.
+
+That's one range per line of the cell's row, a wrapped row having
+several, each spanning the cell's text and padding between its pipes.
+
+For example, with POSITION in the wrapped `this is a much' cell of:
+
+  │ A     │ B              │
+  ├───────┼────────────────┤
+  │ short │ this is a much │
+  │       │ longer text    │
+
+returns the ranges of ` this is a much ' and ` longer text    '."
+  (when (get-text-property position 'agent-shell-markdown-table-cell)
+    (save-excursion
+      (goto-char position)
+      (let ((column (seq-count (lambda (border)
+                                 (< border position))
+                               (agent-shell-markdown--table-line-borders)))
+            (ranges nil))
+        ;; Up to the row's first line, the one carrying its cell starts.
+        (while (and (not (text-property-any
+                          (line-beginning-position) (line-end-position)
+                          'agent-shell-markdown-table-cell-start t))
+                    (zerop (forward-line -1))))
+        (while (progn
+                 (let ((borders (agent-shell-markdown--table-line-borders)))
+                   (push (cons (1+ (seq-elt borders (1- column)))
+                               (seq-elt borders column))
+                         ranges))
+                 (and (zerop (forward-line 1))
+                      (agent-shell-markdown--table-continuation-line-p))))
+        (nreverse ranges)))))
+
+(defun agent-shell-markdown--table-line-borders ()
+  "Return the positions of the current line's characters outside a cell.
+Those are a data row's pipes, in order.  Nil on a line without cells.
+
+For example, on the line `│ 1 │ 2 │' starting at position 10, returns
+\(10 14 18), and on the separator row `├───┼───┤' returns nil."
+  (when (text-property-not-all (line-beginning-position) (line-end-position)
+                               'agent-shell-markdown-table-cell nil)
+    (seq-remove (lambda (pos)
+                  (get-text-property pos 'agent-shell-markdown-table-cell))
+                (number-sequence (line-beginning-position)
+                                 (1- (line-end-position))))))
+
+(defun agent-shell-markdown--table-continuation-line-p ()
+  "Return non-nil if the current line continues a wrapped table row.
+That's a line with cells but no cell starts, which only a row's first
+line carries.
+
+For example, in the wrapped row:
+
+  │ short │ this is a much │
+  │       │ longer text    │
+
+returns nil on the first line and non-nil on the second."
+  (and (text-property-not-all (line-beginning-position) (line-end-position)
+                              'agent-shell-markdown-table-cell nil)
+       (not (text-property-any (line-beginning-position) (line-end-position)
+                               'agent-shell-markdown-table-cell-start t))))
+
 (defun agent-shell-markdown-table--move-cell (direction)
   "Move point to the next or previous cell in the table at point.
 DIRECTION is `:forward' or `:backward'.  Signals `user-error' when
@@ -5478,6 +5797,56 @@ whose stickiness would otherwise be dropped."
                                    (delq property (copy-sequence sticky)))))
         (setq pos next)))))
 
+(defun agent-shell-markdown--mouse-press-p ()
+  "Return non-nil if the last input was a mouse button press.
+That's the first half of a click, its release still to come.
+
+For example, returns non-nil while `down-mouse-1' runs, and nil while
+the `mouse-1' that follows it runs."
+  (and (mouse-event-p last-input-event)
+       (memq 'down (event-modifiers last-input-event))))
+
+(defvar agent-shell-markdown--pending-hint nil
+  "Hint waiting for the current mouse click to finish, or nil.
+Set by `agent-shell-markdown--echo-hint'.")
+
+(defun agent-shell-markdown--echo-hint (text)
+  "Echo TEXT in the echo area without logging it to *Messages*.
+
+Hints echo again whenever point lands on what they describe, so logging
+them would only bury the messages worth keeping.  Like `agent-shell--echo',
+which this file can't use without requiring `agent-shell'.
+
+When a mouse press moved point there, the release that follows would
+clear the echo area at once, so TEXT waits for the click to finish (see
+`agent-shell-markdown--echo-pending-hint').
+
+For example, TEXT \"Press RET to copy cell\" shows in the echo area and
+leaves *Messages* as it was."
+  (if (agent-shell-markdown--mouse-press-p)
+      (progn
+        (setq agent-shell-markdown--pending-hint text)
+        (add-hook 'post-command-hook #'agent-shell-markdown--echo-pending-hint))
+    (let ((message-log-max nil))
+      (message "%s" text))))
+
+(defun agent-shell-markdown--echo-pending-hint ()
+  "Echo the hint a mouse press left pending, once its click finishes.
+
+Waits through the press itself, then echoes after whichever command the
+release ran, unless that command echoed something of its own (a copy
+confirmation, say), which the hint would otherwise hide.
+
+For example, clicking into a blockquote leaves \"Press RET to copy
+quote\" showing, while clicking a code block's label leaves \"Code
+block copied\"."
+  (unless (agent-shell-markdown--mouse-press-p)
+    (remove-hook 'post-command-hook #'agent-shell-markdown--echo-pending-hint)
+    (when-let* ((text agent-shell-markdown--pending-hint)
+                ((not (current-message))))
+      (agent-shell-markdown--echo-hint text))
+    (setq agent-shell-markdown--pending-hint nil)))
+
 (defun agent-shell-markdown--make-hint-sensor (hint)
   "Return a `cursor-sensor-functions' value echoing HINT on entry.
 
@@ -5493,7 +5862,7 @@ nil (its key is unbound there) leaves the echo area alone."
   (list (lambda (_window _old-pos sensor-action)
           (when (eq sensor-action 'entered)
             (when-let* ((text (funcall hint)))
-              (message "%s" text))))))
+              (agent-shell-markdown--echo-hint text))))))
 
 (cl-defun agent-shell-markdown--image-hint (&key action keymap file)
   "Return the hint text for an image ACTION opens via KEYMAP.

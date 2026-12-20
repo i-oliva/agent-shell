@@ -697,6 +697,55 @@ it is still picked up by the bare-URL linkifier."
                                      'agent-shell-ui-section nil))))
       (delete-file image-file))))
 
+(ert-deftest agent-shell-markdown-previews-padded-test ()
+  "Test previews alone on a line get a single blank line on each side.
+Two in a row share one blank line, an existing blank line isn't
+doubled, an image inside prose isn't padded, and the gap below waits
+for the next line to stream in."
+  (let ((first (make-temp-file "agent-shell-test" nil ".svg"))
+        (second (make-temp-file "agent-shell-test" nil ".svg")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                  ((symbol-function 'image-supported-file-p) (lambda (_f) t))
+                  ((symbol-function 'create-image)
+                   (lambda (&rest _) '(image :type svg :fake t)))
+                  ((symbol-function 'image-flush) (lambda (&rest _) nil)))
+          ;; Bare paths and `![alt](url)' markup alike.
+          (with-temp-buffer
+            (insert (format "Here:\n%s\n![b](%s)\nDone.\n" first second))
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal (format "Here:\n\n%s\n\nb\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max))))
+            ;; Idempotent.
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal (format "Here:\n\n%s\n\nb\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max)))))
+          ;; Existing blank lines are kept, not doubled.
+          (with-temp-buffer
+            (insert (format "Here:\n\n%s\n\nDone.\n" first))
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal (format "Here:\n\n%s\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max)))))
+          ;; An image inside prose is left as is.
+          (with-temp-buffer
+            (insert (format "see ![a](%s) here\nnext\n" first))
+            (agent-shell-markdown-replace-markup :force t)
+            (should (equal "see a here\nnext\n"
+                           (buffer-substring-no-properties (point-min) (point-max)))))
+          ;; Streaming: the gap below arrives with the next line.
+          (with-temp-buffer
+            (insert (format "Here:\n%s\n" first))
+            (agent-shell-markdown-replace-markup)
+            (should (equal (format "Here:\n\n%s\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max))))
+            (goto-char (point-max))
+            (insert "Done.\n")
+            (agent-shell-markdown-replace-markup)
+            (should (equal (format "Here:\n\n%s\n\nDone.\n" first)
+                           (buffer-substring-no-properties (point-min) (point-max))))))
+      (delete-file first)
+      (delete-file second))))
+
 (ert-deftest agent-shell-markdown-image-hints-open-key ()
   ;; A rendered image gives no hint that it's actionable beyond the hand
   ;; pointer, which only the mouse sees, so entering it echoes whichever
@@ -2196,6 +2245,8 @@ body
       (should (eq (get-text-property i 'face with-lang)
                   'agent-shell-markdown-source-block-language))
       (should (eq (get-text-property i 'pointer with-lang) 'hand))
+      (should (equal (get-text-property i 'help-echo with-lang)
+                     "Copy block"))
       (should (keymapp (get-text-property i 'keymap with-lang))))))
 
 (ert-deftest agent-shell-markdown-source-block-copy-hint-follows-binding ()
@@ -2734,6 +2785,47 @@ Outro"))))
     (should (equal (get-text-property (point-min) 'line-prefix)
                    agent-shell-markdown-list-line-prefix))))
 
+(ert-deftest agent-shell-markdown-list-wrap-prefix-follows-marker-and-depth ()
+  (with-temp-buffer
+    (let ((source "- Bullet
+123. Number
+  - Nested
+  123) Nested number
+")
+          (agent-shell-markdown-list-bullets '("A")))
+      (insert source)
+      (agent-shell-markdown-replace-markup)
+      (let ((prefixes
+             (save-excursion
+               (goto-char (point-min))
+               (seq-map (lambda (_)
+                          (prog1 (get-text-property (point) 'wrap-prefix)
+                            (forward-line 1)))
+                        '(bullet number nested-bullet nested-number)))))
+        (pcase-let ((`((space :width (,bullet . width)) (space :width (,number . width))
+                      (space :width (,nested-bullet . width))
+                      (space :width (,nested-number . width)))
+                     (seq-map (lambda (prefix) (get-text-property 0 'display prefix))
+                              prefixes)))
+          (should (< bullet number))
+          (should (< bullet nested-bullet))
+          (should (< number nested-number)))
+        (agent-shell-markdown-replace-markup :complete t)
+        (goto-char (point-min))
+        (dolist (prefix prefixes)
+          (should (equal prefix " "))
+          (should (equal (text-properties-at 0 prefix)
+                         (list 'display (get-text-property 0 'display prefix))))
+          (should (equal (get-text-property (point) 'wrap-prefix) prefix))
+          (save-excursion
+            (skip-chars-forward " ")
+            (skip-chars-forward "^ \n")
+            (should (equal (get-text-property (point) 'display)
+                           `(space :align-to ,(plist-get (cdr (get-text-property 0 'display prefix)) :width)))))
+          (forward-line 1))
+        (should (equal (agent-shell-markdown-reconstruct (point-min) (point-max))
+                       source))))))
+
 (ert-deftest agent-shell-markdown-list-framed-when-flush-against-prose ()
   ;; A list flush against prose gains a blank line on each side.  The
   ;; buffer text shows the rendered glyphs (base indent is display-only).
@@ -3263,9 +3355,9 @@ after" nil)))))
 
 (ert-deftest agent-shell-markdown-table-leaves-cell-link-keys-alone ()
   ;; Cells hold whatever the inline passes rendered, links included.  A
-  ;; table claims no keys and echoes no hint of its own (item navigation
-  ;; walks its cells like any other item), so a link sitting in a cell
-  ;; keeps both: RET opens it, and entering it says so.
+  ;; table's own keys go only where a cell binds none, and it carries no
+  ;; hint sensor, so a link sitting in a cell keeps both: RET opens it,
+  ;; and entering it says so.
   (let ((rendered (agent-shell-markdown-convert "| A | [docs](https://example.com) |
 |---|---|
 | 1 | 2 |"))
@@ -3794,9 +3886,9 @@ returns (agent-shell-markdown-table agent-shell-markdown-table-zebra)."
   ;; `agent-shell-markdown-table', which is what lets a face-remapping
   ;; setup pin a whole table by naming that one face.  It comes last in
   ;; the header and zebra inherit lists, so their own styling still
-  ;; wins, but first in the border's, so a font a theme sets on
-  ;; `font-lock-comment-face' can't size borders apart from the cells
-  ;; (issue #868).
+  ;; wins, but first in the border's, so a font set on the face
+  ;; supplying the border colour can't size borders apart from the
+  ;; cells (issue #868).
   (dolist (face '(agent-shell-markdown-table-header
                   agent-shell-markdown-table-zebra))
     (should (equal (seq-drop (face-attribute face :inherit) 1)
@@ -4254,6 +4346,171 @@ returns (agent-shell-markdown-table agent-shell-markdown-table-zebra)."
         (end-of-line)
         (should-not (agent-shell-markdown-table-cell-at-point (1- (point))))))))
 
+(ert-deftest agent-shell-markdown-table-ret-copies-cell ()
+  ;; RET on a cell copies it, a click only moves point, and borders bind
+  ;; no keys of their own.
+  (with-temp-buffer
+    (insert "| A | B |
+|---|---|
+| 1 | two |
+")
+    (agent-shell-markdown-replace-markup)
+    (let ((kill-ring nil))
+      (goto-char (point-min))
+      (should-not (get-text-property (point) 'keymap))
+      (search-forward "two")
+      (should-not (lookup-key (get-text-property (point) 'keymap)
+                              [mouse-1]))
+      (should-not (get-text-property (point) 'pointer))
+      (call-interactively (lookup-key (get-text-property (point) 'keymap)
+                                      (kbd "RET")))
+      (should (equal (current-kill 0) "two")))))
+
+(ert-deftest agent-shell-markdown-handle-point-in-table-echoes-per-cell ()
+  ;; Landing on each cell echoes the copy key, unlogged, while staying
+  ;; in a cell or landing on a link in one echoes nothing of the table's.
+  (with-temp-buffer
+    (insert "| A | B |
+|---|---|
+| 1 | [docs](https://example.com) |
+")
+    (agent-shell-markdown-replace-markup)
+    (let ((echoed nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format-string &rest args)
+                   (push (list (apply #'format format-string args)
+                               message-log-max)
+                         echoed))))
+        (goto-char (point-min))
+        (search-forward "A")
+        (agent-shell-markdown--handle-point-in-table)
+        (forward-char)
+        (agent-shell-markdown--handle-point-in-table)
+        (search-forward "B")
+        (agent-shell-markdown--handle-point-in-table)
+        (search-forward "doc")
+        (agent-shell-markdown--handle-point-in-table))
+      (should (equal (nreverse echoed)
+                     '(("Press RET to copy cell" nil)
+                       ("Press RET to copy cell" nil)))))))
+
+(ert-deftest agent-shell-markdown-source-block-ret-copies-from-anywhere ()
+  ;; RET copies a code block's body from anywhere in its panel, entering
+  ;; it says so, and only the label copies on a click.
+  (with-temp-buffer
+    (insert "```elisp
+(foo)
+```
+")
+    (agent-shell-markdown-replace-markup)
+    (let ((kill-ring nil)
+          (echoed nil))
+      (goto-char (point-min))
+      (search-forward "(foo")
+      (should-not (lookup-key (get-text-property (point) 'keymap) [mouse-1]))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format-string &rest args)
+                   (setq echoed (apply #'format format-string args)))))
+        (funcall (seq-first (get-text-property (point)
+                                               'cursor-sensor-functions))
+                 nil nil 'entered))
+      (should (equal echoed "Press RET to copy block"))
+      (call-interactively (lookup-key (get-text-property (point) 'keymap)
+                                      (kbd "RET")))
+      (should (equal (current-kill 0) "(foo)"))
+      (goto-char (point-min))
+      (search-forward "elisp")
+      (should (lookup-key (get-text-property (point) 'keymap) [mouse-1])))))
+
+(ert-deftest agent-shell-markdown-echo-hint-waits-for-click-to-finish ()
+  ;; A hint echoed by a mouse press waits out the press, then shows
+  ;; after the release, unless the release echoed something of its own.
+  (let ((press `(down-mouse-1 ,(list (selected-window) 1 '(0 . 0) 0)))
+        (release `(mouse-1 ,(list (selected-window) 1 '(0 . 0) 0)))
+        (post-command-hook nil)
+        (agent-shell-markdown--pending-hint nil)
+        (shown nil)
+        (echoed nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (format-string &rest args)
+                 (push (apply #'format format-string args) echoed)))
+              ((symbol-function 'current-message)
+               (lambda () shown)))
+      (let ((last-input-event press))
+        (agent-shell-markdown--echo-hint "Press RET to copy quote")
+        (should-not echoed)
+        (run-hooks 'post-command-hook)
+        (should-not echoed))
+      (let ((last-input-event release))
+        (run-hooks 'post-command-hook))
+      (should (equal echoed '("Press RET to copy quote")))
+      (should-not post-command-hook)
+      ;; The release's own message wins over the hint.
+      (setq echoed nil
+            shown "Code block copied")
+      (let ((last-input-event press))
+        (agent-shell-markdown--echo-hint "Press RET to copy"))
+      (let ((last-input-event release))
+        (run-hooks 'post-command-hook))
+      (should-not echoed)
+      (should-not post-command-hook))))
+
+(ert-deftest agent-shell-markdown-table-cell-ranges-span-cell-area ()
+  ;; A cell spans its text and padding between its pipes, on every line
+  ;; of a wrapped row, and borders are no cell at all.
+  (let ((agent-shell-markdown-table-max-width-fraction 1.0))
+    (cl-letf (((symbol-function 'agent-shell-markdown--display-width)
+               (lambda (&optional _window) 30)))
+      (with-temp-buffer
+        (insert "| A | B |
+|---|---|
+| **short** | this is a much longer description |
+")
+        (agent-shell-markdown-replace-markup)
+        (let ((cell-lines (lambda (position)
+                            (seq-map (lambda (range)
+                                       (buffer-substring-no-properties
+                                        (car range) (cdr range)))
+                                     (agent-shell-markdown--table-cell-ranges
+                                      position)))))
+          (goto-char (point-min))
+          (search-forward "short")
+          (should (equal (funcall cell-lines (1- (point)))
+                         '(" short " "       ")))
+          (search-forward "description")
+          (should (equal (seq-map #'string-trim
+                                  (funcall cell-lines (1- (point))))
+                         '("this is a much" "longer description")))
+          (end-of-line)
+          (should-not (funcall cell-lines (1- (point)))))))))
+
+(ert-deftest agent-shell-markdown-highlight-table-cell-at-point-follows-point ()
+  ;; Moving into a cell highlights it, and leaving the table clears it.
+  (with-temp-buffer
+    (insert "| A | B |
+|---|---|
+| 1 | 2 |
+
+after
+")
+    (agent-shell-markdown-replace-markup)
+    (goto-char (point-min))
+    (search-forward "1")
+    (agent-shell-markdown--highlight-table-cell-at-point)
+    (should (equal (seq-map (lambda (overlay)
+                              (list (overlay-get overlay 'face)
+                                    (buffer-substring-no-properties
+                                     (overlay-start overlay)
+                                     (overlay-end overlay))))
+                            agent-shell-markdown--active-table-cell-overlays)
+                   '((agent-shell-markdown-table-active-cell " 1 "))))
+    (search-forward "after")
+    (agent-shell-markdown--highlight-table-cell-at-point)
+    (should-not agent-shell-markdown--active-table-cell-overlays)
+    (should-not (seq-filter (lambda (overlay)
+                              (overlay-get overlay 'face))
+                            (overlays-in (point-min) (point-max))))))
+
 (ert-deftest agent-shell-markdown-table-previous-cell-walks-cells-in-reverse ()
   (with-temp-buffer
     (insert "| A | B |
@@ -4415,8 +4672,8 @@ link's `keymap' can sit there, so carrying it would spread that one
 link's map over every cell (see
 `agent-shell-markdown--carry-properties').
 
-Plain cell text keeps no keymap of its own, leaving the buffer's own
-keys to navigate it."
+Plain cell text takes the table's own keymap, copying the cell rather
+than opening a link."
   (with-temp-buffer
     (insert "| Bag | Link |\n|---|---|\n| Wool | [wool.com](https://wool.com/x) |\n")
     (agent-shell-markdown-replace-markup)
@@ -4430,7 +4687,8 @@ keys to navigate it."
                           (kbd "RET"))))
     (goto-char (point-min))
     (should (search-forward "Wool" nil t))
-    (should-not (get-text-property (match-beginning 0) 'keymap))))
+    (should (eq (get-text-property (match-beginning 0) 'keymap)
+                agent-shell-markdown--table-cell-map))))
 
 (ert-deftest agent-shell-markdown-convert-table-in-fenced-block-untouched ()
   ;; A table inside a fenced block stays untouched (source-block body

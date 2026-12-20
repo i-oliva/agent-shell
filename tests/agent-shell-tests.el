@@ -8968,6 +8968,7 @@ A claim skips the provider handler and core but still records activity."
   "Return an `agent-shell-mode' buffer NAME with BASE-NAME and session TITLE."
   (with-current-buffer (generate-new-buffer name)
     (setq major-mode 'agent-shell-mode)
+    (setq default-directory "/tmp/")
     (setq-local agent-shell--state
                 (agent-shell--make-state
                  :agent-config '((:buffer-name . "Claude")
@@ -9052,33 +9053,115 @@ A claim skips the provider handler and core but still records activity."
     candidates))
 
 (ert-deftest agent-shell--read-shell-buffer-titled-names-test ()
-  "Test titled names of one agent list exactly as their untitled names did."
-  (let ((agent-shell-buffer-name-format 'default)
-        (untitled (list (agent-shell-tests--make-named-shell
-                         "Claude Agent @ proj" nil "Fix flaky tests")
-                        (agent-shell-tests--make-named-shell
-                         "Claude Agent @ proj<2>" nil "Add tests"))))
+  "Test titled names drop their <N> unless another shares name and title."
+  (let* ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
+         (shells (list (agent-shell-tests--make-named-shell
+                        "Claude @ proj: Fix flaky tests"
+                        "Claude @ proj" "Fix flaky tests")
+                       (agent-shell-tests--make-named-shell
+                        "Claude @ proj: Add tests"
+                        "Claude @ proj<2>" "Add tests")
+                       (agent-shell-tests--make-named-shell
+                        "Claude @ proj<3>")
+                       (agent-shell-tests--make-named-shell
+                        "Claude @ proj<4>"))))
     (unwind-protect
-        (let ((expected (agent-shell-tests--picker-candidates untitled)))
-          (seq-do #'kill-buffer untitled)
-          (setq untitled nil)
-          (let* ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
-                 (titled (list (agent-shell-tests--make-named-shell
-                                "Claude @ proj: Fix flaky tests"
-                                "Claude @ proj" "Fix flaky tests")
-                               (agent-shell-tests--make-named-shell
-                                "Claude @ proj: Add tests"
-                                "Claude @ proj<2>" "Add tests"))))
-            (unwind-protect
-                (progn
-                  (should (equal (mapcar #'substring-no-properties expected)
-                                 '("proj    ready Fix flaky tests"
-                                   "proj<2> ready Add tests")))
-                  (should (equal-including-properties
-                           (agent-shell-tests--picker-candidates titled)
-                           expected)))
-              (seq-do #'kill-buffer titled))))
-      (seq-do #'kill-buffer untitled))))
+        (should (equal (mapcar #'substring-no-properties
+                               (agent-shell-tests--picker-candidates shells))
+                       '("proj    ready Fix flaky tests  /tmp"
+                         "proj    ready Add tests  /tmp"
+                         "proj<3> ready   /tmp"
+                         "proj<4> ready   /tmp")))
+      (seq-do #'kill-buffer shells))))
+
+(ert-deftest agent-shell--read-shell-buffer-default-names-test ()
+  "Test names in the `default' format list as their buffers are named."
+  (let ((agent-shell-buffer-name-format 'default)
+        (shells (list (agent-shell-tests--make-named-shell
+                       "Claude Agent @ proj" nil "Fix flaky tests")
+                      (agent-shell-tests--make-named-shell
+                       "Claude Agent @ proj<2>" nil "Add tests"))))
+    (unwind-protect
+        (should (equal (mapcar #'substring-no-properties
+                               (agent-shell-tests--picker-candidates shells))
+                       '("proj    ready Fix flaky tests  /tmp"
+                         "proj<2> ready Add tests  /tmp")))
+      (seq-do #'kill-buffer shells))))
+
+(ert-deftest agent-shell--format-relative-time-test ()
+  "Test times read as their largest whole unit, and nil as nil."
+  (should-not (agent-shell--format-relative-time nil))
+  (dolist (case '((0 . "now")
+                  (59 . "now")
+                  (60 . "1m")
+                  (3599 . "59m")
+                  (3600 . "1h")
+                  (7199 . "1h")
+                  (86399 . "23h")
+                  (86400 . "1d")
+                  (604799 . "6d")
+                  (604800 . "1w")
+                  (2591999 . "4w")
+                  (2592000 . "1mo")
+                  (31535999 . "12mo")
+                  (31536000 . "1y")
+                  (94608000 . "3y")))
+    (should (equal (agent-shell--format-relative-time
+                    (time-subtract nil (car case)))
+                   (cdr case)))))
+
+(ert-deftest agent-shell--read-shell-buffer-active-test ()
+  "Test candidates show how long ago each shell was active, right-aligned."
+  (let ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
+        (shells (list (agent-shell-tests--make-named-shell
+                       "Claude @ a" nil "First")
+                      (agent-shell-tests--make-named-shell
+                       "Claude @ b" nil "Second")
+                      (agent-shell-tests--make-named-shell
+                       "Claude @ c" nil "Third"))))
+    (unwind-protect
+        (progn
+          (with-current-buffer (nth 0 shells)
+            (map-put! agent-shell--state :last-activity-time
+                      (time-subtract nil 180)))
+          (with-current-buffer (nth 1 shells)
+            (map-put! agent-shell--state :last-activity-time
+                      (time-subtract nil (* 12 60))))
+          (should (equal (mapcar #'substring-no-properties
+                                 (agent-shell-tests--picker-candidates shells))
+                         '("a ready  3m First  /tmp"
+                           "b ready 12m Second  /tmp"
+                           "c ready     Third  /tmp"))))
+      (seq-do #'kill-buffer shells))))
+
+(ert-deftest agent-shell--truncate-location-test ()
+  "Test long locations keep their end, cut to the given width."
+  (should (equal (agent-shell--truncate-location
+                  :location "~/src/proj" :max-width 20)
+                 "~/src/proj"))
+  (should (equal (agent-shell--truncate-location
+                  :location "~/src/worktrees/fix-flaky-tests" :max-width 20)
+                 "…ees/fix-flaky-tests")))
+
+(ert-deftest agent-shell--read-shell-buffer-location-test ()
+  "Test candidates end with their location, flush right and matchable."
+  (let ((agent-shell-buffer-name-format 'agent-shell-buffer-name-with-title)
+        (shell (agent-shell-tests--make-named-shell
+                "Claude @ proj" nil "Fix flaky tests")))
+    (unwind-protect
+        (progn
+          (with-current-buffer shell
+            (setq default-directory "/src/worktrees/fix-flaky-tests/"))
+          (cl-letf (((symbol-function 'window-width) (lambda (&rest _) 60)))
+            (let ((candidate (car (agent-shell-tests--picker-candidates
+                                   (list shell)))))
+              (should (equal (substring-no-properties candidate)
+                             "proj ready Fix flaky tests  …ees/fix-flaky-tests"))
+              (should (equal (get-text-property
+                              (- (length candidate) (length "…ees/fix-flaky-tests") 1)
+                              'display candidate)
+                             '(space :align-to (- right 21)))))))
+      (kill-buffer shell))))
 
 (ert-deftest agent-shell--refresh-buffer-name-test ()
   "A function format renames the shell, until renamed by other means."
@@ -10843,7 +10926,9 @@ would ever render it."
         (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
                   ((symbol-function 'image-supported-file-p) (lambda (_f) t))
                   ((symbol-function 'create-image) (lambda (&rest _) '(image :fake t)))
-                  ((symbol-function 'image-flush) (lambda (&rest _) nil)))
+                  ((symbol-function 'image-flush) (lambda (&rest _) nil))
+                  ;; Batch has no font to measure on a faked graphical display.
+                  ((symbol-function 'default-font-width) (lambda () 1)))
           (with-temp-buffer
             (insert (format "plot\n\n![alt](%s)" image-file))
             (put-text-property (point-min) (point-max) 'agent-shell-ui-section 'body)
@@ -11616,8 +11701,8 @@ After [link](https://after.com/x)
     (agent-shell-previous-item)
     (should (looking-at-p "Quoted"))))
 
-(ert-deftest agent-shell-table-cells-claim-no-keys-of-their-own ()
-  "A rendered table leaves the buffer's keys alone.
+(ert-deftest agent-shell-table-cells-leave-tab-to-item-navigation ()
+  "A rendered table's cells bind RET to copy, leaving TAB alone.
 
 Cell navigation used to come from a keymap text property, which took
 precedence over `agent-shell-mode-map' and so kept TAB from ever
@@ -11630,7 +11715,8 @@ reaching item navigation."
     (use-local-map agent-shell-mode-map)
     (should (search-forward "A"))
     (goto-char (match-beginning 0))
-    (should-not (get-text-property (point) 'keymap))
+    (should (eq #'agent-shell-markdown-copy-table-cell-at-point
+                (key-binding (kbd "RET"))))
     (should (eq #'agent-shell-next-item (key-binding (kbd "TAB"))))
     ;; A link in a cell still keeps its own.
     (should (search-forward "docs"))
@@ -12623,6 +12709,24 @@ at or after point, which puts diagnostics from other lines at point."
                    (push (apply #'format format-string args) messages)))))
       (agent-shell-active-message-hide :active-message active-message))
     (should-not messages)))
+
+(ert-deftest agent-shell-new-shell-prefix-prompts-for-agent-test ()
+  "A prefix argument prompts for the agent despite a preferred one."
+  (let ((agent-shell-preferred-agent-config 'preferred-agent)
+        (picked '((:identifier . picked-agent)))
+        (dwim-args nil))
+    (cl-letf (((symbol-function 'agent-shell--resolved-agent-configs)
+               (lambda () (list '((:identifier . preferred-agent)))))
+              ((symbol-function 'agent-shell-select-config)
+               (lambda (&rest _) picked))
+              ((symbol-function 'agent-shell--offer-saved-sessions)
+               #'ignore)
+              ((symbol-function 'agent-shell--dwim)
+               (lambda (&rest args) (setq dwim-args args))))
+      (agent-shell-new-shell)
+      (should (equal dwim-args '(:new-shell t)))
+      (agent-shell-new-shell '(4))
+      (should (equal dwim-args (list :new-shell t :config picked))))))
 
 (ert-deftest agent-shell-quick-prompt-requires-preferred-config-test ()
   "Without a preferred agent, no shell starts and nothing is read."
