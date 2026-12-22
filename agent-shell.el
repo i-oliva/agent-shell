@@ -4570,16 +4570,25 @@ Clears STATE's `:expanded-activity-group'."
                                       :tool-calls (map-elt state :tool-calls)))
                            (agent-shell-elicitation--clear :state state)
                            (agent-shell--collapse-expanded-activity-group state)
-                           ;; A pushed turn has no response to carry a stop
-                           ;; reason or usage, but it did end.  Subscribers
-                           ;; treat it like a turn started here.
-                           (let ((data (list (cons :stop-reason "end_turn")
-                                             (cons :usage (map-elt state :usage)))))
-                             (agent-shell--emit-event
-                              :event 'turn-complete
-                              :data data)
-                             (agent-shell--start-idle-timer :event 'turn-complete :data data))
-                           (agent-shell--prompt-queue-process-next))))
+                           ;; A pushed turn has no response, so its end carries
+                           ;; the stop reason.  Subscribers treat it like a turn
+                           ;; started here.
+                           (let* ((stop-reason (or (map-nested-elt acp-notification
+                                                                   '(params update stopReason))
+                                                   "end_turn"))
+                                  (event (if (equal stop-reason "failed") 'error 'turn-complete))
+                                  (data (if (eq event 'error)
+                                            (list (cons :message "The turn failed"))
+                                          (list (cons :stop-reason stop-reason)
+                                                (cons :usage (map-elt state :usage))))))
+                             (agent-shell--emit-event :event event :data data)
+                             (when (eq event 'turn-complete)
+                               (agent-shell--start-idle-timer :event event :data data))
+                             ;; A turn that was stopped or failed elsewhere does
+                             ;; not start the next one here.
+                             (if (equal stop-reason "end_turn")
+                                 (agent-shell--prompt-queue-process-next)
+                               (agent-shell--prompt-queue-display))))))
           (acp-logging-enabled
            (agent-shell--update-fragment
             :state state

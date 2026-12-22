@@ -120,6 +120,41 @@ anything the user has typed and not submitted."
                    '((turn-complete (:stop-reason . "end_turn") (:usage (:total-tokens . 7)))
                      queue)))))
 
+(ert-deftest agent-shell-push-end-reports-how-the-turn-ended-test ()
+  "A pushed turn that was stopped or failed does not count as finished work."
+  (dolist (case '(("cancelled" turn-complete show-queue)
+                  ("failed" error show-queue)
+                  ("end_turn" turn-complete next-prompt)))
+    (let ((events nil)
+          (state (list (cons :buffer (current-buffer))
+                       (cons :client 'test-client)
+                       (cons :last-activity-time nil)
+                       (cons :usage nil)
+                       (cons :tool-calls nil)
+                       (cons :active-requests (list '((:method . "session/push") (:id . 100))))
+                       (cons :last-entry-type nil))))
+      (cl-letf (((symbol-function 'agent-shell--flush-stream-render) #'ignore)
+                ((symbol-function 'agent-shell--finish-output) #'ignore)
+                ((symbol-function 'agent-shell--collapse-expanded-activity-group) #'ignore)
+                ((symbol-function 'agent-shell-heartbeat-stop) #'ignore)
+                ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                ((symbol-function 'acp-send-response) #'ignore)
+                ((symbol-function 'agent-shell--prompt-queue-process-next)
+                 (lambda () (push 'next-prompt events)))
+                ((symbol-function 'agent-shell--prompt-queue-display)
+                 (lambda (&rest _) (push 'show-queue events)))
+                ((symbol-function 'agent-shell--emit-event)
+                 (lambda (&rest args)
+                   (push (plist-get args :event) events)
+                   (when (eq (plist-get args :event) 'turn-complete)
+                     (should (equal (map-elt (plist-get args :data) :stop-reason) (car case)))))))
+        (agent-shell--on-notification
+         :state state
+         :acp-notification `((method . "session/update")
+                             (params . ((update . ((sessionUpdate . "session_push_end")
+                                                   (stopReason . ,(car case)))))))))
+      (should (equal (reverse events) (cdr case))))))
+
 ;; The same session can be open elsewhere, such as on a phone.
 (ert-deftest agent-shell-withdrawn-request-takes-its-prompt-down-test ()
   "`$/cancel_request' settles the permission or form it names, and no other."
