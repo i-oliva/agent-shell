@@ -44,6 +44,11 @@
 When run, the buffer is narrowed to the body region and
 `inhibit-read-only' is in effect.")
 
+(defvar agent-shell-ui-post-expand-group-hook nil
+  "Hook run after expanding a group of fragments.
+When run, the buffer is narrowed to the group's children, some of
+which may still be collapsed.")
+
 (defvar agent-shell-ui-debug-enabled nil
   "When non-nil, surface internal UI debugging aids.
 For example, fragment qualified-ids appear in the echo area on
@@ -1078,7 +1083,12 @@ collapsing closes them all.
     (agent-shell-ui--set-indicator-collapsed header collapsed)
     (map-put! state :collapsed collapsed)
     (put-text-property (map-elt header :start) (map-elt header :end)
-                       'agent-shell-ui-state state)))
+                       'agent-shell-ui-state state)
+    (unless collapsed
+      (save-mark-and-excursion
+        (save-restriction
+          (narrow-to-region (map-elt region :start) (map-elt region :end))
+          (run-hooks 'agent-shell-ui-post-expand-group-hook))))))
 
 (defun agent-shell-ui--insert-fragment (model qualified-id &optional expanded navigation)
   "Insert fragment from MODEL with QUALIFIED-ID text properties.

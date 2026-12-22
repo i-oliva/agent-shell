@@ -3754,6 +3754,37 @@ buffer and one image is displayed in its place."
         (agent-shell-markdown-rerender-tables)
         (should (= calls 0))))))
 
+;; Long sessions keep most tables in collapsed tool output; laying them
+;; all out on each resize froze Emacs.
+(ert-deftest agent-shell-markdown-rerender-tables-waits-for-hidden-tables ()
+  (with-temp-buffer
+    (insert "| A | B |\n|---|---|\n| 1 | 2 |\n")
+    (agent-shell-markdown-replace-markup)
+    (let ((calls 0))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 500))
+                ((symbol-function 'agent-shell-markdown--render-table)
+                 (lambda (_table) (setq calls (1+ calls)))))
+        (put-text-property (point-min) (point-max) 'invisible t)
+        (agent-shell-markdown-rerender-tables)
+        (should (= calls 0))
+        (put-text-property (point-min) (point-max) 'invisible nil)
+        (agent-shell-markdown-rerender-tables)
+        (should (= calls 1))))))
+
+;; Each announced property change makes font-lock rescan the region, which
+;; is quadratic in the table's size.
+(ert-deftest agent-shell-markdown-table-styling-is-not-announced ()
+  (with-temp-buffer
+    (insert "| A | B |\n|---|---|\n"
+            (mapconcat (lambda (n) (format "| **%d** | [x](https://example.com) |\n" n))
+                       (number-sequence 1 40) ""))
+    (let ((changes 0))
+      (add-hook 'after-change-functions (lambda (&rest _) (setq changes (1+ changes))) nil t)
+      (agent-shell-markdown--render-table
+       (list (cons :source (buffer-string)) (cons :start (point-min)) (cons :end (point-max))))
+      (should (< changes 10)))))
+
 (ert-deftest agent-shell-markdown-rerender-table-from-source ()
   ;; With SOURCE, the table at POS is laid out from it, SOURCE becomes
   ;; its stored source, and the text around the table is left alone.

@@ -13894,7 +13894,13 @@ for this buffer's windows and are removed automatically when the
 buffer is killed.  Added to `agent-shell-mode-hook' and
 `agent-shell-viewport-view-mode-hook' so both the shell and its
 viewport realign; a same-size window switch also fires the
-buffer-change hook, so first display is covered too."
+buffer-change hook, so first display is covered too.
+
+Tables in collapsed fragments wait until their fragment opens."
+  (add-hook 'agent-shell-ui-post-expand-fragment-at-point-hook
+            #'agent-shell-markdown-rerender-tables 90 t)
+  (add-hook 'agent-shell-ui-post-expand-group-hook
+            #'agent-shell-markdown-rerender-tables 90 t)
   (add-hook 'window-size-change-functions
             #'agent-shell--realign-on-change nil t)
   (add-hook 'window-buffer-change-functions

@@ -4404,8 +4404,12 @@ a link's hint at its last character rather than one position past it.
 
 For example, tagging the row `│ a │ docs │', `docs' rendering a link,
 leaves `docs' opening its URL on RET and the rest of the row copying
-the cell under point."
-  (let ((pos start))
+the cell under point.
+
+Runs without modification hooks, as
+`agent-shell-markdown--mirror-face-to-font-lock-face' does."
+  (let ((inhibit-modification-hooks t)
+        (pos start))
     (while (< pos end)
       (let ((next (min (next-single-property-change pos 'keymap nil end)
                        (next-single-property-change
@@ -4414,9 +4418,9 @@ the cell under point."
                    (not (get-text-property pos 'keymap)))
           (add-text-properties pos next
                                (list 'keymap agent-shell-markdown--table-cell-map)))
-        (setq pos next))))
-  (dolist (property '(keymap cursor-sensor-functions))
-    (agent-shell-markdown--add-rear-nonsticky start end property)))
+        (setq pos next)))
+    (dolist (property '(keymap cursor-sensor-functions))
+      (agent-shell-markdown--add-rear-nonsticky start end property))))
 
 (defun agent-shell-markdown--render-table (table)
   "Render TABLE by replacing [:start, :end] with the rendered :source.
@@ -4490,6 +4494,11 @@ whose stored width differs.  A table first laid out off-screen
 \(string-width) or at another width is realigned once shown, while
 tables already correct for the current width are left untouched.
 
+Tables inside a collapsed fragment are left stale: long sessions hold
+most of their tables there, and laying out what nobody sees froze Emacs
+on every resize.  `agent-shell--enable-realign' calls this again, with
+the buffer narrowed to the fragment, when one opens.
+
 A no-op when the buffer isn't displayed (nothing to measure
 against) or when every table is already at the current width, so it
 is safe to call on display and on resize."
@@ -4504,8 +4513,9 @@ is safe to call on display and on resize."
           (while (setq match (text-property-search-forward
                               'agent-shell-markdown-table-source))
             (let ((beg (prop-match-beginning match)))
-              (unless (eql width (get-text-property
-                                  beg 'agent-shell-markdown-table-width))
+              (unless (or (eql width (get-text-property
+                                      beg 'agent-shell-markdown-table-width))
+                          (invisible-p beg))
                 (push (list (cons :source (get-text-property
                                            beg 'agent-shell-markdown-table-source))
                             (cons :start (copy-marker beg))
@@ -5732,8 +5742,13 @@ Setting both means we look right in both contexts.
 Only positions with a non-nil `face' are mirrored; positions
 already carrying a `font-lock-face' from elsewhere are
 overwritten — agent-shell-markdown owns the styling for the chars it
-produced."
-  (let ((pos start))
+produced.
+
+Runs without modification hooks: the text itself was announced when it
+was inserted.  Announcing every run again made font-lock rescan the
+region each time, which froze Emacs for minutes on a large table."
+  (let ((inhibit-modification-hooks t)
+        (pos start))
     (while (< pos end)
       (let ((face (get-text-property pos 'face))
             (next (or (next-single-property-change pos 'face nil end) end)))
