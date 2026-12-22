@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 1.0.10
+;; Version: 1.1.2
 ;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.21.1"))
 
-(defconst agent-shell--version "1.0.10")
+(defconst agent-shell--version "1.1.2")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -59,6 +59,7 @@
 (require 'json)
 (require 'mailcap)
 (require 'map)
+(require 'xref)
 (require 'agent-shell-artist)
 (require 'agent-shell-faces)
 (require 'agent-shell-markdown)
@@ -1841,65 +1842,70 @@ SWITCH-TO-SHELL when non-nil prompts to pick an existing shell.
 NEW-SHELL and SWITCH-TO-SHELL are mutually exclusive.
 
 This function respects `agent-shell-prefer-viewport-interaction' and
-handles viewport mode detection, existing shell reuse, and project context."
+handles viewport mode detection, existing shell reuse, and project context.
+
+Landing in another buffer pushes where it was invoked onto xref's
+marker stack, so \\[xref-go-back] comes back, as from any other jump."
   (when (and new-shell switch-to-shell)
     (error ":new-shell and :switch-to-shell are mutually exclusive"))
-  (if agent-shell-prefer-viewport-interaction
-      (if (and (not new-shell)
-               (not project-current-directory-override)
-               (or (derived-mode-p 'agent-shell-viewport-view-mode)
-                   (derived-mode-p 'agent-shell-viewport-edit-mode)))
-          (agent-shell-toggle)
-        (let* ((shell-buffer
-                (cond (switch-to-shell
-                       (agent-shell--read-shell-buffer :prompt "Switch to shell: "))
-                      (new-shell
-                       (agent-shell--start :config (or config
-                                                       (agent-shell--auto-preferred-config)
-                                                       (agent-shell-select-config
-                                                        :prompt "Start new agent: ")
-                                                       (error "No agent config found"))
-                                           :no-focus t
-                                           :new-session t))
-                      (t
-                       (agent-shell--shell-buffer))))
-               (text (agent-shell--context :shell-buffer shell-buffer)))
-          (agent-shell--display-viewport-when-ready
-           :shell-buffer shell-buffer
-           :append text)))
-    (cond (switch-to-shell
-           (let* ((shell-buffer (agent-shell--read-shell-buffer
-                                 :prompt "Switch to shell: "))
-                  (text (agent-shell--context :shell-buffer shell-buffer)))
-             (agent-shell--display-buffer shell-buffer)
-             (when text
-               (agent-shell--insert-to-shell-buffer :text text
-                                                    :shell-buffer shell-buffer))))
-          (new-shell
-           (let* ((shell-buffer (agent-shell--start
-                                 :config (or config
-                                             (agent-shell--auto-preferred-config)
-                                             (agent-shell-select-config
-                                              :prompt "Start new agent: ")
-                                             (error "No agent config found"))
-                                 :no-focus t
-                                 :new-session t))
-                  (text (agent-shell--context :shell-buffer shell-buffer)))
-             (agent-shell--display-and-insert-context shell-buffer text)))
-          (t
-           (if (and (derived-mode-p 'agent-shell-mode)
-                    ;; A project chosen with `project-switch-project'
-                    ;; outranks the shell it was chosen from.
-                    (not project-current-directory-override))
-               (let* ((shell-buffer (agent-shell--shell-buffer :no-create t))
-                      (text (agent-shell--context :shell-buffer shell-buffer)))
-                 (agent-shell-toggle)
-                 (when text
-                   (agent-shell--insert-to-shell-buffer :text text
-                                                        :shell-buffer shell-buffer)))
-             (let* ((shell-buffer (agent-shell--shell-buffer))
+  (let ((origin (point-marker)))
+    (if agent-shell-prefer-viewport-interaction
+        (if (and (not new-shell)
+                 (not project-current-directory-override)
+                 (or (derived-mode-p 'agent-shell-viewport-view-mode)
+                     (derived-mode-p 'agent-shell-viewport-edit-mode)))
+            (agent-shell-toggle)
+          (let* ((shell-buffer
+                  (cond (switch-to-shell
+                         (agent-shell--read-shell-buffer :prompt "Switch to shell: "))
+                        (new-shell
+                         (agent-shell--start :config (or config
+                                                         (agent-shell--auto-preferred-config)
+                                                         (agent-shell-select-config
+                                                          :prompt "Start new agent: ")
+                                                         (error "No agent config found"))
+                                             :no-focus t
+                                             :new-session t))
+                        (t
+                         (agent-shell--shell-buffer))))
+                 (text (agent-shell--context :shell-buffer shell-buffer)))
+            (agent-shell--display-viewport-when-ready
+             :shell-buffer shell-buffer
+             :append text)))
+      (cond (switch-to-shell
+             (let* ((shell-buffer (agent-shell--read-shell-buffer
+                                   :prompt "Switch to shell: "))
                     (text (agent-shell--context :shell-buffer shell-buffer)))
-               (agent-shell--display-and-insert-context shell-buffer text)))))))
+               (agent-shell--display-buffer shell-buffer)
+               (when text
+                 (agent-shell--insert-to-shell-buffer :text text
+                                                      :shell-buffer shell-buffer))))
+            (new-shell
+             (let* ((shell-buffer (agent-shell--start
+                                   :config (or config
+                                               (agent-shell--auto-preferred-config)
+                                               (agent-shell-select-config
+                                                :prompt "Start new agent: ")
+                                               (error "No agent config found"))
+                                   :no-focus t
+                                   :new-session t))
+                    (text (agent-shell--context :shell-buffer shell-buffer)))
+               (agent-shell--display-and-insert-context shell-buffer text)))
+            (t
+             (if (and (derived-mode-p 'agent-shell-mode)
+                      ;; A project chosen with `project-switch-project'
+                      ;; outranks the shell it was chosen from.
+                      (not project-current-directory-override))
+                 (let* ((shell-buffer (agent-shell--shell-buffer :no-create t))
+                        (text (agent-shell--context :shell-buffer shell-buffer)))
+                   (agent-shell-toggle)
+                   (when text
+                     (agent-shell--insert-to-shell-buffer :text text
+                                                          :shell-buffer shell-buffer)))
+               (let* ((shell-buffer (agent-shell--shell-buffer))
+                      (text (agent-shell--context :shell-buffer shell-buffer)))
+                 (agent-shell--display-and-insert-context shell-buffer text))))))
+    (agent-shell--push-origin origin)))
 
 ;;;###autoload
 (defun agent-shell-toggle ()
@@ -4790,6 +4796,67 @@ function before returning."
       (dolist (mode disabled)
         (funcall mode 1)))))
 
+(cl-defun agent-shell--unchanged-lengths (&key destination-buffer replacement-buffer)
+  "Return lengths of the text shared at the start and end of both buffers.
+
+Return an alist with :prefix and :suffix lengths, or nil when the
+accessible text of DESTINATION-BUFFER and REPLACEMENT-BUFFER is
+identical.  The suffix never overlaps the prefix.
+
+For example, \"say hello world\" and \"say hi world\" return
+
+  ((:prefix . 5) (:suffix . 6))"
+  (let* ((case-fold-search nil)
+         (destination-start (with-current-buffer destination-buffer (point-min)))
+         (destination-end (with-current-buffer destination-buffer (point-max)))
+         (replacement-start (with-current-buffer replacement-buffer (point-min)))
+         (replacement-end (with-current-buffer replacement-buffer (point-max)))
+         (comparison (compare-buffer-substrings
+                      destination-buffer destination-start destination-end
+                      replacement-buffer replacement-start replacement-end)))
+    (unless (zerop comparison)
+      (let* ((prefix (1- (abs comparison)))
+             (suffix 0)
+             (upper (- (min (- destination-end destination-start)
+                            (- replacement-end replacement-start))
+                       prefix)))
+        ;; Binary search: if a suffix matches, every shorter one does too.
+        (while (< suffix upper)
+          (let ((candidate (/ (+ suffix upper 1) 2)))
+            (if (zerop (compare-buffer-substrings
+                        destination-buffer (- destination-end candidate) (- destination-end suffix)
+                        replacement-buffer (- replacement-end candidate) (- replacement-end suffix)))
+                (setq suffix candidate)
+              (setq upper (1- candidate)))))
+        (list (cons :prefix prefix)
+              (cons :suffix suffix))))))
+
+(cl-defun agent-shell--replace-file-buffer-contents (&key replacement-buffer max-secs)
+  "Replace the current buffer's text with that of REPLACEMENT-BUFFER.
+
+Stop diffing after MAX-SECS and replace the changed text wholesale.
+
+On Emacs 31 and later, only the text between the unchanged start and
+end of both buffers is replaced, so change hooks see the edited region
+rather than the whole buffer.  Earlier versions replace the whole
+buffer."
+  (if (< emacs-major-version 31)
+      (with-suppressed-warnings ((obsolete replace-buffer-contents))
+        (replace-buffer-contents replacement-buffer max-secs))
+    (when-let* ((destination-buffer (current-buffer))
+                (unchanged (agent-shell--unchanged-lengths
+                            :destination-buffer destination-buffer
+                            :replacement-buffer replacement-buffer)))
+      ;; On timeout Emacs 31 uses the replacement buffer's accessible text.
+      (with-current-buffer replacement-buffer
+        (save-restriction
+          (narrow-to-region (+ (point-min) (map-elt unchanged :prefix))
+                            (- (point-max) (map-elt unchanged :suffix)))
+          (with-current-buffer destination-buffer
+            (replace-region-contents (+ (point-min) (map-elt unchanged :prefix))
+                                     (- (point-max) (map-elt unchanged :suffix))
+                                     replacement-buffer max-secs)))))))
+
 (cl-defun agent-shell--on-fs-write-text-file-request (&key state acp-request)
   "Handle fs/write_text_file ACP-REQUEST with STATE."
   (condition-case err
@@ -4815,7 +4882,9 @@ function before returning."
                 (agent-shell--call-with-inhibited-minor-modes
                  agent-shell-write-inhibit-minor-modes
                  (lambda ()
-                   (replace-buffer-contents content-buffer 1.0)))
+                   (agent-shell--replace-file-buffer-contents
+                    :replacement-buffer content-buffer
+                    :max-secs 1.0)))
                 (basic-save-buffer)))))
         (agent-shell--emit-event
          :event 'file-write
@@ -6119,7 +6188,7 @@ variable (see makunbound)"))
       (add-hook 'kill-emacs-query-functions
                 #'agent-shell--prompt-queue-confirm-kill-emacs)
       ;; Run early, before other hooks may kill shell buffers.
-      (add-hook 'kill-emacs-hook #'agent-shell--save-sessions -50)
+      (add-hook 'kill-emacs-hook #'agent-shell--save-sessions-on-exit -50)
       (add-hook 'change-major-mode-hook #'agent-shell--clean-up nil t)
       (add-hook 'window-configuration-change-hook #'agent-shell--resize-header nil t)
       (add-hook 'buffer-list-update-hook
@@ -11983,23 +12052,35 @@ Returns an alist with insertion details or nil otherwise:
                                    (point-max))
                                (agent-shell--display-buffer shell-buffer)
                                (point-max)))
-               (insert-end nil))
+               (insert-end nil)
+               (landing nil))
           (with-current-buffer shell-buffer
             (when (and (shell-maker-busy)
                        (or submit (not (agent-shell--prompt-input-start))))
               (user-error "Busy, try later"))
             (save-excursion
               (save-restriction
-                (goto-char insert-start)
-                (unless submit
-                  (insert "\n\n"))
-                (insert text)
-                (setq insert-end (point))
+                (if submit
+                    (progn
+                      (goto-char insert-start)
+                      (insert text)
+                      (setq insert-end (point)))
+                  (let ((appended (agent-shell--append-to-input
+                                   :text text
+                                   :input-start (or (agent-shell--prompt-input-start)
+                                                    insert-start)
+                                   :land (not no-focus))))
+                    (setq insert-start (map-elt appended :start)
+                          insert-end (map-elt appended :end)
+                          landing (map-elt appended :landing))))
                 (narrow-to-region insert-start insert-end)
                 ;; TODO: Render prompt markdown?
                 ))
-            (when submit
-              (shell-maker-submit)))
+            (if submit
+                (shell-maker-submit)
+              ;; Land above the inserted text, ready to ask about it.
+              (when landing
+                (goto-char landing))))
           `((:buffer . ,shell-buffer)
             (:start . ,insert-start)
             (:end . ,insert-end)))
@@ -12014,6 +12095,23 @@ Returns an alist with insertion details or nil otherwise:
                             :text text :submit submit
                             :no-focus no-focus :shell-buffer shell-buffer))))
         nil))))
+
+(defun agent-shell--push-origin (origin)
+  "Push ORIGIN onto xref's marker stack if a jump landed in a shell.
+
+ORIGIN is a marker taken before jumping, so \\[xref-go-back] comes back
+to it, as it does from \\[xref-find-definitions].  Pushes only when the
+selected window now shows a shell or viewport other than ORIGIN's
+buffer, so hiding a shell or cancelling a picker pushes nothing.
+
+For example, sending a region from foo.el pushes ORIGIN and
+\\[xref-go-back] returns to it in foo.el."
+  (when (and (not (eq (window-buffer) (marker-buffer origin)))
+             (with-current-buffer (window-buffer)
+               (derived-mode-p 'agent-shell-mode
+                               'agent-shell-viewport-edit-mode
+                               'agent-shell-viewport-view-mode)))
+    (xref-push-marker-stack origin)))
 
 (cl-defun agent-shell-insert (&key text submit no-focus shell-buffer)
   "Insert TEXT into the agent shell at `point-max'.
@@ -12034,15 +12132,22 @@ Returns an alist with insertion details or nil otherwise:
    (:start . START)
    (:end . END))
 
-Uses optional SHELL-BUFFER to make paths relative to shell project."
-  (if (and (not (derived-mode-p 'agent-shell-mode))
-           (or agent-shell-prefer-viewport-interaction
-               (derived-mode-p 'agent-shell-viewport-edit-mode)
-               (derived-mode-p 'agent-shell-viewport-view-mode)))
-      (agent-shell-viewport--show-buffer :append text :submit submit
-                                         :no-focus no-focus :shell-buffer shell-buffer)
-    (agent-shell--insert-to-shell-buffer :text text :submit submit
-                                         :no-focus no-focus :shell-buffer shell-buffer)))
+Uses optional SHELL-BUFFER to make paths relative to shell project.
+
+When inserting lands in another buffer, where TEXT was sent from goes
+on xref's marker stack, so \\[xref-go-back] comes back to it."
+  (let ((origin (point-marker))
+        (inserted (if (and (not (derived-mode-p 'agent-shell-mode))
+                           (or agent-shell-prefer-viewport-interaction
+                               (derived-mode-p 'agent-shell-viewport-edit-mode)
+                               (derived-mode-p 'agent-shell-viewport-view-mode)))
+                      (agent-shell-viewport--show-buffer :append text :submit submit
+                                                         :no-focus no-focus :shell-buffer shell-buffer)
+                    (agent-shell--insert-to-shell-buffer :text text :submit submit
+                                                         :no-focus no-focus :shell-buffer shell-buffer))))
+    (when inserted
+      (agent-shell--push-origin origin))
+    inserted))
 
 (cl-defun agent-shell-send-region (&optional pick-shell)
   "Send region to last accessed shell buffer in project.
@@ -13586,9 +13691,9 @@ the originating key) so the user can type `r' as plain input.
 Otherwise, when a region is active, wrap it as a Markdown block quote
 and insert it at the live prompt, point left below it, ready to type.
 The mark is left where point was, so \\[universal-argument] \\[set-mark-command]
-returns to where reading stopped.  Busy or not makes no difference: with
-`agent-shell-persistent-prompt-enabled' there is a prompt to quote into
-for the whole turn.
+returns to where reading stopped, and so does \\[xref-go-back].  Busy
+or not makes no difference: with `agent-shell-persistent-prompt-enabled'
+there is a prompt to quote into for the whole turn.
 
 Falls back to reading a follow-up prompt in the minibuffer, prefilled
 with the block quote, when there is no prompt to insert into."
@@ -13610,6 +13715,7 @@ with the block quote, when there is no prompt to insert into."
           (agent-shell-prompt-queue
            (agent-shell--prompt-queue-read :initial (concat "\n\n" quoted "\n\n")))
         (push-mark nil t)
+        (xref-push-marker-stack)
         (agent-shell-insert :text (concat quoted "\n\n")
                             :shell-buffer (current-buffer)
                             :no-focus t)

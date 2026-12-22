@@ -37,6 +37,7 @@
 (require 'agent-shell-dnd)
 (require 'agent-shell-list-edit)
 (require 'agent-shell-markdown)
+(require 'agent-shell-prompt)
 (require 'agent-shell-faces)
 (require 'shell-maker)
 (require 'transient)
@@ -118,6 +119,20 @@ restored while the peeked interaction is the same one.")
 ;; Survives mode switches (edit <-> view) which clear buffer-local vars.
 (put 'agent-shell-viewport--ring-index 'permanent-local t)
 
+(defun agent-shell-viewport--append-text (text)
+  "Return where TEXT went after appending it to the compose buffer.
+
+As `agent-shell--append-to-input' does, keeping a line above TEXT to
+land on.  The compose input starts after any cursor-intangible layout
+text (e.g. the newline inserted by `agent-shell-viewport--initialize')."
+  (agent-shell--append-to-input
+   :text text
+   :input-start (if (get-text-property (point-min) 'cursor-intangible)
+                    (or (next-single-property-change (point-min) 'cursor-intangible)
+                        (point-max))
+                  (point-min))
+   :land t))
+
 (cl-defun agent-shell-viewport--show-buffer (&key append override submit no-focus shell-buffer edit)
   "Show a viewport compose buffer for the agent shell.
 
@@ -189,11 +204,10 @@ Returns an alist with insertion details or nil otherwise:
           (setq location (point)))
          ((derived-mode-p 'agent-shell-viewport-edit-mode)
           (unless (string-empty-p text)
-            (save-excursion
-              (goto-char (point-max))
-              (setq insert-start (point))
-              (insert "\n\n" text)
-              (setq insert-end (point)))))
+            (let ((appended (agent-shell-viewport--append-text text)))
+              (setq insert-start (map-elt appended :start)
+                    insert-end (map-elt appended :end)
+                    location (map-elt appended :landing)))))
          (t
           (agent-shell-viewport-edit-mode)
           ;; Transitioned to edit mode. Wipe content.
@@ -203,13 +217,14 @@ Returns an alist with insertion details or nil otherwise:
             (insert (map-elt snapshot :content))
             (goto-char (map-elt snapshot :location))
             (setq agent-shell-viewport--compose-snapshot nil))
-          (save-excursion
-            (goto-char (point-max))
-            (setq insert-start (point))
-            (unless (string-empty-p text)
-              (insert "\n\n" text))
-            (setq insert-end (point)))
-          (setq location (point)))))
+          (if (string-empty-p text)
+              (setq insert-start (point-max)
+                    insert-end (point-max)
+                    location (point))
+            (let ((appended (agent-shell-viewport--append-text text)))
+              (setq insert-start (map-elt appended :start)
+                    insert-end (map-elt appended :end)
+                    location (map-elt appended :landing)))))))
       (agent-shell--display-buffer viewport-buffer)
       ;; A window already showing the buffer keeps its own point, which
       ;; the content wipe above moved to the start.
@@ -1368,8 +1383,9 @@ When FORCE-REFRESH is non-nil, recalculate and update cache."
   (agent-shell-viewport--ensure-buffer)
   (if (and (not force-refresh) agent-shell-viewport--position-cache)
       agent-shell-viewport--position-cache
-    (let ((position (with-current-buffer (agent-shell-viewport--shell-buffer)
-                      (shell-maker-history-position))))
+    (let ((position (when-let* ((shell-buffer (agent-shell-viewport--shell-buffer)))
+                      (with-current-buffer shell-buffer
+                        (shell-maker-history-position)))))
       (setq agent-shell-viewport--position-cache position)
       position)))
 

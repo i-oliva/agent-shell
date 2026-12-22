@@ -7979,6 +7979,18 @@ interaction (e.g. \"1/2\" after switching to the latest interaction)."
       (kill-buffer viewport-buffer)
       (kill-buffer shell-buffer))))
 
+(ert-deftest agent-shell-viewport--position-without-shell-buffer-test ()
+  "Test `agent-shell-viewport--position' returns nil without a shell buffer."
+  (let ((viewport-buffer (generate-new-buffer " *agent-shell killed shell* [viewport]")))
+    (unwind-protect
+        (with-current-buffer viewport-buffer
+          (cl-letf (((symbol-function 'agent-shell-viewport--update-header)
+                     (lambda () nil)))
+            (agent-shell-viewport-view-mode))
+          (should-not (agent-shell-viewport--shell-buffer))
+          (should-not (agent-shell-viewport--position :force-refresh t)))
+      (kill-buffer viewport-buffer))))
+
 (ert-deftest agent-shell-viewport--initialize-overrides-prompt-font-lock-face-test ()
   "The echoed viewport prompt must override copied input font-lock faces."
   (let ((agent-shell-header-style 'text)
@@ -9555,6 +9567,105 @@ into, so busy state alone no longer sends the region to the queue."
             :busy t)
            '(:at-prompt t :mark-at-reading-place t))))
 
+(ert-deftest agent-shell-quote-region-xref-go-back-test ()
+  "Quoting puts the reading place on xref's stack, so going back resumes it."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (save-window-excursion
+                (switch-to-buffer (current-buffer))
+                (goto-char (point-min))
+                (search-forward "list the")
+                (let ((reading-place (point))
+                      (xref--history (cons nil nil)))
+                  (cl-letf (((symbol-function 'agent-shell--get-region)
+                             (lambda (&rest _) '((:content . "list the"))))
+                            ((symbol-function 'agent-shell--typing-at-prompt-p) #'ignore)
+                            ((symbol-function 'shell-maker-point-at-last-prompt-p) #'ignore)
+                            ((symbol-function 'region-active-p) (lambda () t)))
+                    (agent-shell-quote-region))
+                  (xref-go-back)
+                  (list :back-at-reading-place (= (point) reading-place))))))
+           '(:back-at-reading-place t))))
+
+(ert-deftest agent-shell-insert-xref-go-back-test ()
+  "Sending context from another buffer lets `xref-go-back' return to it."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((shell (current-buffer))
+                    (origin (generate-new-buffer "*agent-shell-origin*"))
+                    (agent-shell-prefer-viewport-interaction nil)
+                    (xref--history (cons nil nil)))
+                (unwind-protect
+                    (with-selected-window (frame-first-window)
+                      (save-window-excursion
+                        (delete-other-windows)
+                        (switch-to-buffer origin)
+                        (insert "some source")
+                        (goto-char 3)
+                        (agent-shell-insert :text "context" :shell-buffer shell)
+                        (let ((landed-in-shell (eq (window-buffer) shell)))
+                          (xref-go-back)
+                          (list :landed-in-shell landed-in-shell
+                                :back-in-origin (eq (current-buffer) origin)
+                                :back-at-point (= (point) 3)))))
+                  (kill-buffer origin)))))
+           '(:landed-in-shell t :back-in-origin t :back-at-point t))))
+
+(ert-deftest agent-shell--dwim-xref-go-back-test ()
+  "Carrying context into a shell lets `xref-go-back' return to its source."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((shell (current-buffer))
+                    (origin (generate-new-buffer "*agent-shell-origin*"))
+                    (agent-shell-prefer-viewport-interaction nil)
+                    (xref--history (cons nil nil)))
+                (unwind-protect
+                    (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                               (lambda (&rest _) shell))
+                              ((symbol-function 'agent-shell--context)
+                               (lambda (&rest _) "context from source")))
+                      (with-selected-window (frame-first-window)
+                        (save-window-excursion
+                          (delete-other-windows)
+                          (switch-to-buffer origin)
+                          (insert "some source")
+                          (goto-char 3)
+                          (agent-shell--dwim)
+                          (let ((landed-in-shell (eq (window-buffer) shell)))
+                            (xref-go-back)
+                            (list :landed-in-shell landed-in-shell
+                                  :back-in-origin (eq (current-buffer) origin)
+                                  :back-at-point (= (point) 3))))))
+                  (kill-buffer origin)))))
+           '(:landed-in-shell t :back-in-origin t :back-at-point t))))
+
+(ert-deftest agent-shell--push-origin-test ()
+  "Only landing in a shell other than the origin's buffer is pushed."
+  (let ((origin-buffer (generate-new-buffer "*agent-shell-origin*"))
+        (other (generate-new-buffer "*agent-shell-other*"))
+        (shell (generate-new-buffer "*agent-shell-shell*"))
+        (xref--history (cons nil nil)))
+    (with-current-buffer shell
+      (setq major-mode 'agent-shell-mode))
+    (unwind-protect
+        (with-selected-window (frame-first-window)
+          (save-window-excursion
+            (switch-to-buffer origin-buffer)
+            (let ((origin (point-marker)))
+              (agent-shell--push-origin origin)
+              (should-error (xref-go-back) :type 'user-error)
+              (switch-to-buffer other)
+              (agent-shell--push-origin origin)
+              (should-error (xref-go-back) :type 'user-error)
+              (switch-to-buffer shell)
+              (agent-shell--push-origin origin)
+              (xref-go-back)
+              (should (eq (current-buffer) origin-buffer)))))
+      (seq-do #'kill-buffer (list origin-buffer other shell)))))
+
 (ert-deftest agent-shell-quote-region-waits-for-prompt-test ()
   "Quoting before the first prompt waits for it, like other inserts.
 
@@ -9690,6 +9801,90 @@ command runs locally instead of on the remote host."
                                                      :shell-buffer (current-buffer)
                                                      :no-focus t))
     (should (string-empty-p (buffer-string)))))
+
+(ert-deftest agent-shell--insert-to-shell-buffer-lands-above-text-test ()
+  "Point lands above inserted text, on a line of its own after earlier input.
+
+An empty prompt lands on the prompt line.  Anything typed or inserted
+before gets a blank line to land on, rather than the end of whatever
+came before."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((input-start (agent-shell--prompt-input-start))
+                    (landings nil))
+                (cl-letf (((symbol-function 'agent-shell--display-buffer) #'ignore))
+                  (seq-doseq (text '("first.el:1" "second.el:2"))
+                    (goto-char (point-min))
+                    (agent-shell--insert-to-shell-buffer :text text
+                                                         :shell-buffer (current-buffer))
+                    (push (point) landings)
+                    (when (equal text "first.el:1")
+                      (insert "blah"))))
+                (list :input (buffer-substring-no-properties input-start (point-max))
+                      :landings (seq-map (lambda (pos) (- pos input-start))
+                                         (seq-reverse landings))))))
+           '(:input "blah\n\nfirst.el:1\n\n\n\nsecond.el:2"
+             :landings (0 18)))))
+
+(ert-deftest agent-shell--insert-to-shell-buffer-back-to-back-test ()
+  "Context sent twice without typing in between stays one blank line apart.
+
+Point stays on the prompt line, above both."
+  (should (equal
+           (agent-shell-tests--with-persistent-prompt-shell
+            (lambda ()
+              (let ((input-start (agent-shell--prompt-input-start)))
+                (cl-letf (((symbol-function 'agent-shell--display-buffer) #'ignore))
+                  (agent-shell--insert-to-shell-buffer :text "first.el:1"
+                                                       :shell-buffer (current-buffer))
+                  (agent-shell--insert-to-shell-buffer :text "second.el:2"
+                                                       :shell-buffer (current-buffer)))
+                (list :input (buffer-substring-no-properties input-start (point-max))
+                      :at-prompt (= (point) input-start)))))
+           '(:input "\n\nfirst.el:1\n\nsecond.el:2" :at-prompt t))))
+
+(ert-deftest agent-shell-viewport--append-text-test ()
+  "Appending to the compose buffer keeps its layout newline."
+  (with-temp-buffer
+    (insert (propertize "\n" 'cursor-intangible t))
+    (should (equal (agent-shell-viewport--append-text "first.el:1")
+                   '((:start . 2) (:end . 14) (:landing . 2))))
+    (should (equal (agent-shell-viewport--append-text "second.el:2")
+                   '((:start . 14) (:end . 27) (:landing . 2))))
+    (should (equal (buffer-string) "\n\n\nfirst.el:1\n\nsecond.el:2"))))
+
+(ert-deftest agent-shell--append-to-input-test ()
+  "Appended text sits one blank line below the input, under one landing.
+
+An untouched landing is reused, so context sent back to back stays a
+single blank line apart.  Typing on it earns the next text a landing of
+its own, and trailing blank lines are trimmed either way."
+  (with-temp-buffer
+    (let ((results nil))
+      (push (map-elt (agent-shell--append-to-input :text "a" :input-start 1 :land t)
+                     :landing)
+            results)
+      (push (map-elt (agent-shell--append-to-input :text "b" :input-start 1 :land t)
+                     :landing)
+            results)
+      (push (buffer-string) results)
+      (goto-char 1)
+      (insert "q")
+      (push (map-elt (agent-shell--append-to-input :text "c" :input-start 1 :land t)
+                     :landing)
+            results)
+      (push (buffer-string) results)
+      (goto-char (point-max))
+      (insert "\n\n \n")
+      (push (map-elt (agent-shell--append-to-input :text "d" :input-start 1)
+                     :landing)
+            results)
+      (push (buffer-string) results)
+      (should (equal (seq-reverse results)
+                     '(1 1 "\n\na\n\nb"
+                       10 "q\n\na\n\nb\n\n\n\nc"
+                       nil "q\n\na\n\nb\n\n\n\nc\n\nd"))))))
 
 (ert-deftest agent-shell-submit-leaves-refused-input-untouched-test ()
   "A refused prompt leaves what was typed exactly as it was.
@@ -11381,7 +11576,9 @@ fragment) and `interrupted' (the running turn cancelled)."
         ;; A turn is running when the guards check, which is what lets the
         ;; steer go out at all.  BUSY is what the shell reports later, when
         ;; the agent's answer comes back.
-        (running t))
+        (running t)
+        ;; A steer is recorded in the input history before it is sent.
+        (comint-input-ring (make-ring 10)))
     (cl-letf (((symbol-function 'agent-shell--shell-buffer)
                (lambda (&rest _) (current-buffer)))
               ((symbol-function 'agent-shell--state)
@@ -12844,6 +13041,88 @@ at or after point, which puts diagnostics from other lines at point."
       (with-temp-buffer
         (agent-shell-quick-prompt-yank)
         (should (equal (buffer-string) "killed text"))))))
+
+(ert-deftest agent-shell--unchanged-lengths-test ()
+  "Test `agent-shell--unchanged-lengths' function."
+  (let ((case-fold-search t))
+    (dolist (case '(("abc" "abc" nil)
+                    ("abc" "abcd" ((:prefix . 3) (:suffix . 0)))
+                    ("abcd" "abc" ((:prefix . 3) (:suffix . 0)))
+                    ("" "x" ((:prefix . 0) (:suffix . 0)))
+                    ("x" "" ((:prefix . 0) (:suffix . 0)))
+                    ("aXa" "aYa" ((:prefix . 1) (:suffix . 1)))
+                    ("aaa" "aaaa" ((:prefix . 3) (:suffix . 0)))
+                    ("Abc" "abc" ((:prefix . 0) (:suffix . 2)))
+                    ("héllo" "hallo" ((:prefix . 1) (:suffix . 3)))
+                    ("say hello world" "say hi world" ((:prefix . 5) (:suffix . 6)))
+                    ;; Suffix stops short of overlapping the prefix.
+                    ("hello world" "hello brave world" ((:prefix . 6) (:suffix . 5)))))
+      (with-temp-buffer
+        (insert (nth 0 case))
+        (let ((destination-buffer (current-buffer)))
+          (with-temp-buffer
+            (insert (nth 1 case))
+            (should (equal (agent-shell--unchanged-lengths
+                            :destination-buffer destination-buffer
+                            :replacement-buffer (current-buffer))
+                           (nth 2 case)))))))))
+
+(ert-deftest agent-shell--replace-file-buffer-contents-change-range-test ()
+  "Test change hooks see only the edited region."
+  (skip-unless (>= emacs-major-version 31))
+  (with-temp-buffer
+    (insert "hello world")
+    (let ((destination-buffer (current-buffer))
+          (changes))
+      (add-hook 'after-change-functions
+                (lambda (beg end _length)
+                  (push (cons beg end) changes))
+                nil t)
+      (with-temp-buffer
+        (insert "hello brave world")
+        (let ((replacement-buffer (current-buffer)))
+          (with-current-buffer destination-buffer
+            (agent-shell--replace-file-buffer-contents
+             :replacement-buffer replacement-buffer
+             :max-secs 1.0)
+            (should (equal (buffer-string) "hello brave world"))
+            (should changes)
+            (should (seq-every-p (lambda (change)
+                                   (and (>= (car change) 7)
+                                        (<= (cdr change) 13)))
+                                 changes))))))))
+
+(ert-deftest agent-shell--replace-file-buffer-contents-timeout-test ()
+  "Test a timed out replacement keeps markers in unchanged text.
+Change hooks still see the whole, unnarrowed buffer."
+  (skip-unless (>= emacs-major-version 31))
+  (let ((old (concat "préfixe " (make-string 200000 ?A) " suffixe"))
+        (new (concat "préfixe " (make-string 200001 ?a) " suffixe")))
+    (with-temp-buffer
+      (insert old)
+      (let ((destination-buffer (current-buffer))
+            (prefix-marker (copy-marker 2))
+            (suffix-marker (copy-marker (1- (point-max))))
+            (case-fold-search t)
+            (hook-ran))
+        (add-hook 'before-change-functions
+                  (lambda (_beg _end)
+                    (setq hook-ran t)
+                    (should case-fold-search)
+                    (should (= (point-min) 1))
+                    (should (= (point-max) (1+ (length old)))))
+                  nil t)
+        (with-temp-buffer
+          (insert new)
+          (let ((replacement-buffer (current-buffer)))
+            (with-current-buffer destination-buffer
+              (should-not (agent-shell--replace-file-buffer-contents
+                           :replacement-buffer replacement-buffer
+                           :max-secs 0.000001))
+              (should hook-ran)
+              (should (equal (buffer-string) new))
+              (should (= (marker-position prefix-marker) 2))
+              (should (= (marker-position suffix-marker) (1- (point-max)))))))))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here
