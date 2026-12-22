@@ -4560,6 +4560,21 @@ Clears STATE's `:expanded-activity-group'."
             :on-finished (lambda ()
                            (agent-shell--finish-output :config shell-maker--config
                                                       :success t)
+                           ;; Tidy up as `session/prompt' does at its end.
+                           (map-put! state :tool-calls
+                                     (agent-shell--unfinished-tool-calls
+                                      :tool-calls (map-elt state :tool-calls)))
+                           (agent-shell-elicitation--clear :state state)
+                           (agent-shell--collapse-expanded-activity-group state)
+                           ;; A pushed turn has no response to carry a stop
+                           ;; reason or usage, but it did end.  Subscribers
+                           ;; treat it like a turn started here.
+                           (let ((data (list (cons :stop-reason "end_turn")
+                                             (cons :usage (map-elt state :usage)))))
+                             (agent-shell--emit-event
+                              :event 'turn-complete
+                              :data data)
+                             (agent-shell--start-idle-timer :event 'turn-complete :data data))
                            (agent-shell--prompt-queue-process-next))))
           (acp-logging-enabled
            (agent-shell--update-fragment
@@ -4571,6 +4586,10 @@ Clears STATE's `:expanded-activity-group'."
             :append t
             :above-last-prompt (not (shell-maker-busy)))
            (map-put! state :last-entry-type nil))))
+        ((equal (map-elt acp-notification 'method) "$/cancel_request")
+         (agent-shell--withdraw-request
+          :state state
+          :request-id (map-nested-elt acp-notification '(params requestId))))
         ((equal (map-elt acp-notification 'method) "auth/status_update")
          (map-put! state :auth-status
                    (agent-shell--make-auth-status (map-elt acp-notification 'params)))
@@ -4593,6 +4612,25 @@ Clears STATE's `:expanded-activity-group'."
           :append t
           :above-last-prompt (not (shell-maker-busy)))
          (map-put! state :last-entry-type nil))))
+
+(cl-defun agent-shell--withdraw-request (&key state request-id)
+  "Take down the prompt of REQUEST-ID in STATE, which the agent withdrew.
+
+An agent does so once someone answered the request in another client of the
+same session, or it no longer needs the answer.  Requests without a prompt
+on screen are left alone."
+  (if-let* ((permission (seq-find (lambda (entry)
+                                    (equal (map-elt (cdr entry) :permission-request-id)
+                                           request-id))
+                                  (map-elt state :tool-calls))))
+      (agent-shell--send-permission-response
+       :client (map-elt state :client)
+       :request-id request-id
+       :cancelled t
+       :state state
+       :tool-call-id (car permission))
+    (agent-shell-elicitation--respond
+     :state state :id request-id :action 'cancel)))
 
 (cl-defun agent-shell--on-request (&key state acp-request)
   "Handle incoming ACP-REQUEST using STATE."

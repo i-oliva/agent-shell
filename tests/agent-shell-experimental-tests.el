@@ -84,6 +84,68 @@ anything the user has typed and not submitted."
                    '("just the filenames")))
     (should-not (text-properties-at 0 (ring-ref comint-input-ring 0)))))
 
+;; Attention queues, titles and idle timers all hang off `turn-complete'.
+(ert-deftest agent-shell-experimental-push-end-completes-the-turn-test ()
+  "The end of a pushed turn answers the push and emits `turn-complete'."
+  (let ((events nil)
+        (responses nil)
+        (state (list (cons :buffer (current-buffer))
+                     (cons :client 'test-client)
+                     (cons :heartbeat nil)
+                     (cons :last-activity-time nil)
+                     (cons :usage '((:total-tokens . 7)))
+                     (cons :tool-calls nil)
+                     (cons :elicitations nil)
+                     (cons :active-requests (list '((:method . "session/push") (:id . 100))))
+                     (cons :last-entry-type nil))))
+    (cl-letf (((symbol-function 'agent-shell--flush-stream-render) #'ignore)
+              ((symbol-function 'agent-shell--finish-output) #'ignore)
+              ((symbol-function 'agent-shell--collapse-expanded-activity-group) #'ignore)
+              ((symbol-function 'agent-shell-heartbeat-stop) #'ignore)
+              ((symbol-function 'agent-shell--prompt-queue-process-next)
+               (lambda () (push 'queue events)))
+              ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+              ((symbol-function 'acp-send-response)
+               (lambda (&rest args) (push (map-elt (plist-get args :response) :request-id) responses)))
+              ((symbol-function 'agent-shell--emit-event)
+               (lambda (&rest args) (push (cons (plist-get args :event) (plist-get args :data)) events))))
+      (agent-shell--on-notification
+       :state state
+       :acp-notification '((method . "session/update")
+                           (params . ((update . ((sessionUpdate . "session_push_end"))))))))
+    (should (equal responses '(100)))
+    (should-not (map-elt state :active-requests))
+    ;; Before the queue starts the next turn, or that turn would look over.
+    (should (equal (reverse events)
+                   '((turn-complete (:stop-reason . "end_turn") (:usage (:total-tokens . 7)))
+                     queue)))))
+
+;; The same session can be open elsewhere, such as on a phone.
+(ert-deftest agent-shell-withdrawn-request-takes-its-prompt-down-test ()
+  "`$/cancel_request' settles the permission or form it names, and no other."
+  (let* ((permissions nil)
+         (forms nil)
+         (state (list (cons :buffer (current-buffer))
+                      (cons :client 'test-client)
+                      (cons :last-activity-time nil)
+                      (cons :tool-calls '(("call-1" . ((:permission-request-id . 5)))
+                                          ("call-2" . ((:title . "no prompt"))))))))
+    (cl-letf (((symbol-function 'agent-shell--send-permission-response)
+               (lambda (&rest args)
+                 (push (list (plist-get args :request-id) (plist-get args :tool-call-id)
+                             (plist-get args :cancelled))
+                       permissions)))
+              ((symbol-function 'agent-shell-elicitation--respond)
+               (lambda (&rest args)
+                 (push (list (plist-get args :id) (plist-get args :action)) forms))))
+      (dolist (id '(5 9))
+        (agent-shell--on-notification
+         :state state
+         :acp-notification `((method . "$/cancel_request")
+                             (params . ((requestId . ,id)))))))
+    (should (equal permissions '((5 "call-1" t))))
+    (should (equal forms '((9 cancel))))))
+
 (provide 'agent-shell-experimental-tests)
 
 ;;; agent-shell-experimental-tests.el ends here
