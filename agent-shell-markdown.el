@@ -4409,9 +4409,14 @@ the cell under point.
 Runs without modification hooks, as
 `agent-shell-markdown--mirror-face-to-font-lock-face' does."
   (let ((inhibit-modification-hooks t)
-        (pos start))
+        (pos start)
+        ;; Looked up again only once passed: without links, looking for it
+        ;; from every cell reads the rest of the table each time.
+        (keymap-change start))
     (while (< pos end)
-      (let ((next (min (next-single-property-change pos 'keymap nil end)
+      (when (<= keymap-change pos)
+        (setq keymap-change (next-single-property-change pos 'keymap nil end)))
+      (let ((next (min keymap-change
                        (next-single-property-change
                         pos 'agent-shell-markdown-table-cell nil end))))
         (when (and (get-text-property pos 'agent-shell-markdown-table-cell)
@@ -4421,6 +4426,13 @@ Runs without modification hooks, as
         (setq pos next)))
     (dolist (property '(keymap cursor-sensor-functions))
       (agent-shell-markdown--add-rear-nonsticky start end property))))
+
+(defun agent-shell-markdown--table-layout-key (window)
+  "Return what a table's layout in WINDOW depends on.
+A cons of the body width and the width of a space, both in pixels, so
+zooming or changing the font outdates a table as resizing does."
+  (cons (window-body-width window t)
+        (agent-shell-markdown--table-char-pixel-width window)))
 
 (defun agent-shell-markdown--render-table (table)
   "Render TABLE by replacing [:start, :end] with the rendered :source.
@@ -4449,7 +4461,11 @@ rendered region from inheriting either of our two properties."
          ;; (nil when off-screen / string-width).  Stashed so
          ;; `agent-shell-markdown-rerender-tables' can re-lay out only the
          ;; tables whose width no longer matches the display.
-         (width (and window (window-body-width window t)))
+         ;; Text inside a closed fold measures as zero pixels, so a table
+         ;; rendered there has no width either: it is laid out on opening.
+         (width (and window
+                     (not (invisible-p table-start))
+                     (agent-shell-markdown--table-layout-key window)))
          (rendered (agent-shell-markdown--render-table-source
                     :source source :window window))
          (carried (agent-shell-markdown--carry-properties table-start)))
@@ -4503,7 +4519,7 @@ A no-op when the buffer isn't displayed (nothing to measure
 against) or when every table is already at the current width, so it
 is safe to call on display and on resize."
   (when-let* ((window (get-buffer-window (current-buffer) t))
-              (width (window-body-width window t)))
+              (width (agent-shell-markdown--table-layout-key window)))
     (let ((regions nil))
       ;; Collect the stale tables' bounds (as markers, so re-rendering
       ;; one doesn't invalidate the others) and stashed source.
@@ -4513,8 +4529,8 @@ is safe to call on display and on resize."
           (while (setq match (text-property-search-forward
                               'agent-shell-markdown-table-source))
             (let ((beg (prop-match-beginning match)))
-              (unless (or (eql width (get-text-property
-                                      beg 'agent-shell-markdown-table-width))
+              (unless (or (equal width (get-text-property
+                                        beg 'agent-shell-markdown-table-width))
                           (invisible-p beg))
                 (push (list (cons :source (get-text-property
                                            beg 'agent-shell-markdown-table-source))
@@ -4522,6 +4538,16 @@ is safe to call on display and on resize."
                             (cons :end (copy-marker (prop-match-end match))))
                       regions))))))
       (agent-shell-markdown--relayout-tables (nreverse regions)))))
+
+(defun agent-shell-markdown--without-invisible (source)
+  "Return SOURCE, a table's markdown, without the `invisible' property.
+A table first rendered inside a closed fold keeps it in its stash, and
+its cells would measure as zero pixels wide once the fold is open."
+  (if (text-property-not-all 0 (length source) 'invisible nil source)
+      (let ((shown (copy-sequence source)))
+        (remove-text-properties 0 (length shown) '(invisible nil) shown)
+        shown)
+    source))
 
 (defun agent-shell-markdown--relayout-tables (tables)
   "Lay out TABLES again from their markdown, without it being an edit.
@@ -4549,7 +4575,8 @@ lays out that one table over [1, 34)."
       (save-excursion
         (dolist (table tables)
           (agent-shell-markdown--render-table
-           (list (cons :source (map-elt table :source))
+           (list (cons :source (agent-shell-markdown--without-invisible
+                                (map-elt table :source)))
                  (cons :start (marker-position (map-elt table :start)))
                  (cons :end (marker-position (map-elt table :end)))))
           (set-marker (map-elt table :start) nil)

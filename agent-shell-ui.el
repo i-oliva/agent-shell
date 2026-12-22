@@ -704,12 +704,17 @@ In the form:
 
   ((start . 1)
    (end . 3))."
-  (when-let* ((qualified-id (map-elt (get-text-property (or position (point)) 'agent-shell-ui-state) :qualified-id)))
-    (agent-shell-ui--nearest-range-matching-property
-     :property 'agent-shell-ui-state
-     :value qualified-id
-     :predicate (lambda (qualified-id property)
-                  (equal (map-elt property :qualified-id) qualified-id)))))
+  (let ((position (or position (point))))
+    (when-let* ((qualified-id (map-elt (get-text-property position 'agent-shell-ui-state) :qualified-id)))
+      (save-mark-and-excursion
+        ;; Start inside the block: from its first char, or from a point
+        ;; elsewhere, the backward search walks the whole conversation above.
+        (goto-char (1+ position))
+        (agent-shell-ui--nearest-range-matching-property
+         :property 'agent-shell-ui-state
+         :value qualified-id
+         :predicate (lambda (qualified-id property)
+                      (equal (map-elt property :qualified-id) qualified-id)))))))
 
 (defvar-local agent-shell-ui--block-cache nil
   "Markers for the blocks most recently updated in this buffer.
@@ -866,17 +871,21 @@ so it costs whatever sits above the group, and a collapsed group looks
 its header up several times per child update: without the cache a
 turn's cost grew with everything already in the buffer (issue #757)."
   (or (agent-shell-ui--cached-group-header group-qualified-id)
-      (when-let* ((match (save-mark-and-excursion
-                           (goto-char (point-min))
-                           (text-property-search-forward
-                            'agent-shell-ui-state nil
-                            (lambda (_ state)
+      (when-let* ((header-p (lambda (_ state)
                               (and (equal (map-elt state :qualified-id)
                                           group-qualified-id)
-                                   (eq (map-elt state :kind) 'group)))
-                            t)))
-                  (range (agent-shell-ui--block-range
-                          :position (prop-match-beginning match))))
+                                   (eq (map-elt state :kind) 'group))))
+                  (start (if (funcall header-p nil (get-text-property
+                                                    (point) 'agent-shell-ui-state))
+                             ;; A toggle starts on the header itself.
+                             (point)
+                           (when-let* ((match (save-mark-and-excursion
+                                                (goto-char (point-min))
+                                                (text-property-search-forward
+                                                 'agent-shell-ui-state nil
+                                                 header-p t))))
+                             (prop-match-beginning match))))
+                  (range (agent-shell-ui--block-range :position start)))
         (agent-shell-ui--cache-block group-qualified-id range)
         range)))
 
@@ -1593,7 +1602,9 @@ are skipped — they have no fold indicator to act on."
             ('expanded t)
             ('collapsed nil)
             (_ (not (agent-shell-ui--majority-collapsed-p)))))
-         (origin (point))
+         ;; Markers: opening a fold can lay out its tables again, which
+         ;; resizes the text above ORIGIN and the next fragment.
+         (origin (point-marker))
          ;; Dedup: text-property-search may visit the same qualified-id
          ;; multiple times within a single block's propertied region.
          (seen-ids nil))
@@ -1605,18 +1616,21 @@ are skipped — they have no fold indicator to act on."
                            (lambda (_ state)
                              (and state (map-elt state :navigatable)))
                            t))
-          (when-let* ((start (prop-match-beginning next))
-                      (state (get-text-property start 'agent-shell-ui-state))
-                      (qid (map-elt state :qualified-id))
-                      ((not (member qid seen-ids))))
-            (push qid seen-ids)
-            (when (eq (map-elt state :collapsed) (not target-collapsed))
-              (goto-char start)
-              (agent-shell-ui--toggle-fragment-at-point)))
-          (goto-char (prop-match-end next)))))
+          (let ((end (copy-marker (prop-match-end next))))
+            (when-let* ((start (prop-match-beginning next))
+                        (state (get-text-property start 'agent-shell-ui-state))
+                        (qid (map-elt state :qualified-id))
+                        ((not (member qid seen-ids))))
+              (push qid seen-ids)
+              (when (eq (map-elt state :collapsed) (not target-collapsed))
+                (goto-char start)
+                (agent-shell-ui--toggle-fragment-at-point)))
+            (goto-char end)
+            (set-marker end nil)))))
     (setq agent-shell-ui--fold-toggle-state
           (if target-collapsed 'collapsed 'expanded))
-    (goto-char origin)))
+    (goto-char origin)
+    (set-marker origin nil)))
 
 (defun agent-shell-ui--string-or-nil (str)
   "Return STR if it is not nil and not empty, otherwise nil."
@@ -1812,9 +1826,34 @@ stands in for `isearch-filter-visible'."
      ((not search-invisible)
       (isearch-filter-visible beg end))
      ((eq search-invisible 'open)
-      (agent-shell-ui--isearch-expand-fragment beg end)
-      t)
+      (agent-shell-ui--isearch-open-match beg end))
      (t t))))
+
+(defun agent-shell-ui--isearch-open-match (beg end)
+  "Expand the fragment hiding the match between BEG and END and accept it.
+
+Opening a fragment can render its body or lay out its tables again,
+which moves the match.  Return nil then, with point at the edge of the
+body, so isearch looks for the match once more and finds where it is."
+  (let* ((text (buffer-substring-no-properties beg end))
+         (block (agent-shell-ui--block-range :position beg))
+         (from (when block
+                 (copy-marker
+                  (or (text-property-any (map-elt block :start) (1+ beg)
+                                         'agent-shell-ui-section 'body)
+                      (map-elt block :start))))))
+    ;; Quitting returns here; the text above it may change size.
+    (when (integerp isearch-opoint)
+      (setq isearch-opoint (copy-marker isearch-opoint)))
+    (agent-shell-ui--isearch-expand-fragment beg end)
+    (or (not from)
+        (and (<= end (point-max))
+             (string= text (buffer-substring-no-properties beg end)))
+        (progn
+          (goto-char (if isearch-forward
+                         from
+                       (map-elt (agent-shell-ui--block-range :position from) :end)))
+          nil))))
 
 (defun agent-shell-ui--isearch-track-opened (qualified-id)
   "Record QUALIFIED-ID as expanded by the ongoing search."

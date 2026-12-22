@@ -3741,7 +3741,7 @@ buffer and one image is displayed in its place."
     (agent-shell-markdown-replace-markup)
     (let ((calls 0))
       (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
-                ((symbol-function 'window-body-width) (lambda (&rest _) 500))
+                ((symbol-function 'agent-shell-markdown--table-layout-key) (lambda (_) 500))
                 ((symbol-function 'agent-shell-markdown--render-table)
                  (lambda (_table) (setq calls (1+ calls)))))
         ;; Stored width (nil, rendered off-screen) differs from 500.
@@ -3756,13 +3756,46 @@ buffer and one image is displayed in its place."
 
 ;; Long sessions keep most tables in collapsed tool output; laying them
 ;; all out on each resize froze Emacs.
+;; Each cell looked for the end of the table: 1,600 rows froze Emacs for minutes.
+(ert-deftest agent-shell-markdown-tag-table-looks-for-links-once ()
+  "Without links, one search covers the whole table."
+  (with-temp-buffer
+    (dotimes (_ 200) (insert (propertize "cell" 'agent-shell-markdown-table-cell t) " | "))
+    (let ((searches 0)
+          (search (symbol-function 'next-single-property-change)))
+      (cl-letf (((symbol-function 'next-single-property-change)
+                 (lambda (pos property &rest args)
+                   (when (eq property 'keymap) (setq searches (1+ searches)))
+                   (apply search pos property args)))
+                ((symbol-function 'agent-shell-markdown--add-rear-nonsticky) #'ignore))
+        (agent-shell-markdown--tag-table :start (point-min) :end (point-max)))
+      (should (< searches 5)))
+    (should (get-text-property (point-min) 'keymap))
+    (should-not (get-text-property (+ (point-min) 4) 'keymap))))
+
+(ert-deftest agent-shell-markdown-relayout-tables-shows-cells-drawn-in-a-fold ()
+  "Markdown stored inside a closed fold is laid out as visible text."
+  (let ((source (concat (propertize "| a | b |" 'invisible t) "\n")) drawn)
+    (with-temp-buffer
+      (insert "table")
+      (cl-letf (((symbol-function 'agent-shell-markdown--render-table)
+                 (lambda (table) (setq drawn (map-elt table :source)))))
+        (agent-shell-markdown--relayout-tables
+         (list (list (cons :source source)
+                     (cons :start (copy-marker (point-min)))
+                     (cons :end (copy-marker (point-max))))))))
+    (should (equal drawn "| a | b |\n"))
+    (should-not (text-property-not-all 0 (length drawn) 'invisible nil drawn))
+    ;; The stored markdown itself is left alone.
+    (should (get-text-property 0 'invisible source))))
+
 (ert-deftest agent-shell-markdown-rerender-tables-waits-for-hidden-tables ()
   (with-temp-buffer
     (insert "| A | B |\n|---|---|\n| 1 | 2 |\n")
     (agent-shell-markdown-replace-markup)
     (let ((calls 0))
       (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
-                ((symbol-function 'window-body-width) (lambda (&rest _) 500))
+                ((symbol-function 'agent-shell-markdown--table-layout-key) (lambda (_) 500))
                 ((symbol-function 'agent-shell-markdown--render-table)
                  (lambda (_table) (setq calls (1+ calls)))))
         (put-text-property (point-min) (point-max) 'invisible t)

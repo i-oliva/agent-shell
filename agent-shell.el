@@ -4438,8 +4438,12 @@ Clears STATE's `:expanded-activity-group'."
              ;; Status is completed or failed so the user
              ;; likely selected one of: accepted/rejected/always.
              ;; Remove stale permission dialog.
-             (when (member (map-nested-elt acp-notification '(params update status))
-                           '("completed" "failed"))
+             (when (and (member (map-nested-elt acp-notification '(params update status))
+                                '("completed" "failed"))
+                        ;; No pending request, no dialog: looking for one
+                        ;; walks the whole conversation.
+                        (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId))
+                                                            :permission-request-id)))
                ;; block-id must be the same as the one used as
                ;; agent-shell--update-fragment param by "session/request_permission".
                (agent-shell--delete-fragment :state state :block-id (format "permission-%s" (map-nested-elt acp-notification '(params update toolCallId)))))
@@ -13923,6 +13927,20 @@ redisplay hooks is unsafe."
             (run-with-idle-timer 0.15 nil #'agent-shell--realign-rendered
                                  buffer)))))
 
+(defvar-local agent-shell--undo-input-start nil
+  "Where the active prompt's input started when the last command began.")
+
+(defun agent-shell--forget-shifted-undo ()
+  "Reset undo when text above the active prompt changed size since the last command.
+Laying out a table again, on a resize or when its fold opens, moves the
+input but not the positions in its undo entries, so undo would delete
+conversation text instead (see `agent-shell--reset-undo-history')."
+  (let ((start (agent-shell--prompt-input-start)))
+    (unless (eql start agent-shell--undo-input-start)
+      (when agent-shell--undo-input-start
+        (agent-shell--reset-undo-history))
+      (setq agent-shell--undo-input-start start))))
+
 (defun agent-shell--enable-realign ()
   "Keep the current buffer's rendered markdown aligned to its window.
 
@@ -13939,6 +13957,8 @@ Tables in collapsed fragments wait until their fragment opens."
             #'agent-shell-markdown-rerender-tables 90 t)
   (add-hook 'agent-shell-ui-post-expand-group-hook
             #'agent-shell-markdown-rerender-tables 90 t)
+  (when (derived-mode-p 'agent-shell-mode)
+    (add-hook 'pre-command-hook #'agent-shell--forget-shifted-undo nil t))
   (add-hook 'window-size-change-functions
             #'agent-shell--realign-on-change nil t)
   (add-hook 'window-buffer-change-functions

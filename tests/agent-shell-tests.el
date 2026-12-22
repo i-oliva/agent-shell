@@ -13124,5 +13124,32 @@ Change hooks still see the whole, unnarrowed buffer."
               (should (= (marker-position prefix-marker) 2))
               (should (= (marker-position suffix-marker) (1- (point-max)))))))))))
 
+(ert-deftest agent-shell--forget-shifted-undo-test ()
+  "Undo removes the draft, not conversation text, once text above it changed size."
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (insert "a table row\nAgent> ")
+      (let ((input (copy-marker (point))))
+        (cl-letf (((symbol-function 'agent-shell--prompt-input-start)
+                   (lambda (&rest _) (marker-position input)))
+                  ((symbol-function 'agent-shell--live-input-prompt-p) (lambda (_) t)))
+          (setq-local comint-last-prompt (cons (copy-marker (point-min)) input))
+          (buffer-enable-undo)
+          (setq buffer-undo-list nil)
+          (agent-shell--forget-shifted-undo)
+          (insert "first")
+          (undo-boundary)
+          (insert " second")
+          (let ((undo buffer-undo-list))
+            (agent-shell--forget-shifted-undo)
+            ;; Nothing moved, so each step can still be undone.
+            (should (eq undo buffer-undo-list)))
+          ;; A table is laid out again, which records no undo.
+          (let ((buffer-undo-list t))
+            (save-excursion (goto-char (point-min)) (insert "a wider ")))
+          (agent-shell--forget-shifted-undo)
+          (primitive-undo 1 buffer-undo-list)
+          (should (equal (buffer-string) "a wider a table row\nAgent> ")))))))
+
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here

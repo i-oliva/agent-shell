@@ -363,6 +363,66 @@ lands on the earlier child's header line once that child collapses."
                                       (agent-shell-ui-tests--visible-text))))
       (kill-buffer buf))))
 
+;;; bodies that change size when they open
+
+(defun agent-shell-ui-tests--relayout-body ()
+  "Shorten the runs of x in the fragment that just opened.
+Stands in for `agent-shell-markdown-rerender-tables', which lays tables
+out again for the window's width when their fragment opens."
+  (save-excursion
+    (let ((inhibit-read-only t))
+      (goto-char (point-min))
+      (while (re-search-forward "x\\{10,\\}" nil t)
+        (replace-match (apply #'propertize "xx" (text-properties-at (match-beginning 0)))
+                       t t)))))
+
+(defun agent-shell-ui-tests--make-buffer-with-resizing-fragments ()
+  "Return a buffer with four collapsed fragments whose bodies shrink on opening."
+  (let ((buf (agent-shell-ui-tests--make-buffer-with-fragments
+              (mapcar (lambda (id)
+                        `((:namespace-id . "ns") (:block-id . ,id) (:label-left . "label")
+                          (:body . ,(concat (make-string 400 ?x) " needle " id))))
+                      '("1" "2" "3" "4")))))
+    (with-current-buffer buf
+      (add-hook 'agent-shell-ui-post-expand-fragment-at-point-hook
+                #'agent-shell-ui-tests--relayout-body nil t))
+    buf))
+
+(ert-deftest agent-shell-ui-toggle-all-reaches-fragments-below-a-resized-one-test ()
+  "Expanding all opens every fragment, though opening one resizes its body."
+  (let ((buf (agent-shell-ui-tests--make-buffer-with-resizing-fragments)))
+    (unwind-protect
+        (with-current-buffer buf
+          (goto-char (point-max))
+          (let ((agent-shell-ui--fold-toggle-state 'collapsed))
+            (agent-shell-ui-toggle-all-fragments))
+          (dolist (id '("1" "2" "3" "4"))
+            (should-not (agent-shell-ui-tests--fragment-collapsed-p "ns" id)))
+          (should (eobp)))
+      (kill-buffer buf))))
+
+(ert-deftest agent-shell-ui-isearch-finds-a-match-that-moved-test ()
+  "A match that moves when its fragment opens is found where it is now."
+  (dolist (forward '(t nil))
+    (let ((buf (agent-shell-ui-tests--make-buffer-with-resizing-fragments)))
+      (unwind-protect
+          (with-current-buffer buf
+            (goto-char (if forward (point-min) (point-max)))
+            ;; The loop in `isearch-search'.
+            (let ((search-invisible 'open) (isearch-forward forward) (isearch-opoint (point))
+                  (found nil) (tries 0))
+              (while (and (not found) (< (setq tries (1+ tries)) 10)
+                          (if forward
+                              (search-forward "needle" nil t)
+                            (search-backward "needle" nil t)))
+                (setq found (agent-shell-ui--isearch-filter-predicate
+                             (match-beginning 0) (match-end 0))))
+              (should found)
+              (should (equal (match-string 0) "needle"))
+              (should (looking-at-p (if forward " 1" "needle 4")))
+              (should (= (goto-char isearch-opoint) (if forward (point-min) (point-max))))))
+        (kill-buffer buf)))))
+
 ;;; isearch
 
 (defun agent-shell-ui-tests--isearch-filter-on (needle)
