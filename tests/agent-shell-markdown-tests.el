@@ -3577,6 +3577,59 @@ after" nil)))))
                           5))
                  '("a 日" "本語"))))
 
+(ert-deftest agent-shell-markdown-table-char-height-scale-follows-font-change ()
+  ;; A scale measured under one font must not outlive it: after a
+  ;; font change, CJK glyphs as tall as ASCII need no scaling.
+  (let ((agent-shell-markdown--table-line-height-cache nil)
+        (agent-shell-markdown--table-height-scale-cache
+         (make-hash-table :test 'eq))
+        (font "Menlo 14")
+        (heights '(("Menlo 14" . (("A" . 16) ("看" . 20)))
+                   ("PingFang SC 14" . (("A" . 20) ("看" . 20))))))
+    (cl-letf (((symbol-function 'face-font)
+               (lambda (&rest _) font))
+              ((symbol-function 'agent-shell-markdown--table-measure-line-height)
+               (lambda (_win str)
+                 (map-nested-elt heights (list font str)))))
+      (should (= 0.8 (agent-shell-markdown--table-char-height-scale
+                      :char ?看 :window (selected-window))))
+      (setq font "PingFang SC 14")
+      (should-not (agent-shell-markdown--table-char-height-scale
+                   :char ?看 :window (selected-window))))))
+
+(ert-deftest agent-shell-markdown-table-char-height-scale-measures-in-window ()
+  ;; Glyphs are measured in the window showing the table, whose frame
+  ;; may use another font than the selected window's.
+  (save-window-excursion
+    (let ((agent-shell-markdown--table-line-height-cache nil)
+          (agent-shell-markdown--table-height-scale-cache
+           (make-hash-table :test 'eq))
+          (table-window (split-window))
+          (measured-in nil))
+      (cl-letf (((symbol-function 'agent-shell-markdown--table-measure-line-height)
+                 (lambda (win _str)
+                   (push win measured-in)
+                   20)))
+        (agent-shell-markdown--table-char-height-scale
+         :char ?看 :window table-window))
+      (should measured-in)
+      (should (seq-every-p (lambda (win) (eq win table-window)) measured-in)))))
+
+(ert-deftest agent-shell-markdown-table-measure-line-height-ignores-vscroll ()
+  ;; `buffer-text-pixel-size' subtracts the window's vscroll, so a
+  ;; window scrolled partway into its top line must not shrink the
+  ;; measured height, and its vscroll must be left as it was.
+  (let ((vscroll 12))
+    (cl-letf (((symbol-function 'window-vscroll)
+               (lambda (&rest _) vscroll))
+              ((symbol-function 'set-window-vscroll)
+               (lambda (_win value &rest _) (setq vscroll value)))
+              ((symbol-function 'buffer-text-pixel-size)
+               (lambda (&rest _) (cons 10 (- 21 vscroll)))))
+      (should (= 21 (agent-shell-markdown--table-measure-line-height
+                     (selected-window) "A")))
+      (should (= 12 vscroll)))))
+
 (defun agent-shell-markdown-tests--image-text (text)
   "Return TEXT with a `display' image over all of it.
 As a render function shows an equation: the source stays in the
@@ -3741,15 +3794,18 @@ buffer and one image is displayed in its place."
     (agent-shell-markdown-replace-markup)
     (let ((calls 0))
       (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
-                ((symbol-function 'agent-shell-markdown--table-layout-key) (lambda (_) 500))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 500))
+                ((symbol-function 'agent-shell-markdown--table-font)
+                 (lambda (_window) "Menlo 16"))
                 ((symbol-function 'agent-shell-markdown--render-table)
                  (lambda (_table) (setq calls (1+ calls)))))
         ;; Stored width (nil, rendered off-screen) differs from 500.
         (agent-shell-markdown-rerender-tables)
         (should (= calls 1))
         ;; Mark the table as already laid out for 500 -> skipped.
-        (put-text-property (point-min) (point-max)
-                           'agent-shell-markdown-table-width 500)
+        (add-text-properties (point-min) (point-max)
+                             '(agent-shell-markdown-table-width 500
+                               agent-shell-markdown-table-font "Menlo 16"))
         (setq calls 0)
         (agent-shell-markdown-rerender-tables)
         (should (= calls 0))))))
@@ -3795,7 +3851,9 @@ buffer and one image is displayed in its place."
     (agent-shell-markdown-replace-markup)
     (let ((calls 0))
       (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
-                ((symbol-function 'agent-shell-markdown--table-layout-key) (lambda (_) 500))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 500))
+                ((symbol-function 'agent-shell-markdown--table-font)
+                 (lambda (_window) "Menlo 16"))
                 ((symbol-function 'agent-shell-markdown--render-table)
                  (lambda (_table) (setq calls (1+ calls)))))
         (put-text-property (point-min) (point-max) 'invisible t)
@@ -3817,6 +3875,40 @@ buffer and one image is displayed in its place."
       (agent-shell-markdown--render-table
        (list (cons :source (buffer-string)) (cons :start (point-min)) (cons :end (point-max))))
       (should (< changes 10)))))
+
+(ert-deftest agent-shell-markdown-rerender-tables-follows-font-change ()
+  ;; A font change keeps the window's width, yet the table's columns
+  ;; were measured in the old font, so it is laid out again.
+  (with-temp-buffer
+    (insert "| A | B |\n|---|---|\n| 1 | 2 |\n")
+    (agent-shell-markdown-replace-markup)
+    (let ((calls 0)
+          (font "Menlo 16"))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 500))
+                ((symbol-function 'agent-shell-markdown--table-font)
+                 (lambda (_window) font))
+                ((symbol-function 'agent-shell-markdown--render-table)
+                 (lambda (_table) (setq calls (1+ calls)))))
+        (add-text-properties (point-min) (point-max)
+                             '(agent-shell-markdown-table-width 500
+                               agent-shell-markdown-table-font "Menlo 16"))
+        (agent-shell-markdown-rerender-tables)
+        (should (= calls 0))
+        (setq font "JetBrains Mono 16")
+        (agent-shell-markdown-rerender-tables)
+        (should (= calls 1))))))
+
+(ert-deftest agent-shell-markdown-table-font-survives-text-scale ()
+  ;; `text-scale-mode' edits the face remapping in place, so a stored
+  ;; font sharing it would follow the new scale and never look stale.
+  (with-temp-buffer
+    (text-scale-set 2)
+    (let ((font (agent-shell-markdown--table-font (selected-window))))
+      (should (equal font (agent-shell-markdown--table-font (selected-window))))
+      (text-scale-set 3)
+      (should-not (equal font (agent-shell-markdown--table-font
+                               (selected-window)))))))
 
 (ert-deftest agent-shell-markdown-rerender-table-from-source ()
   ;; With SOURCE, the table at POS is laid out from it, SOURCE becomes
@@ -4402,11 +4494,11 @@ returns (agent-shell-markdown-table agent-shell-markdown-table-zebra)."
   ;; whole pass is a no-op since the measurement APIs aren't available.
   (let ((input "Auth System"))
     (should (equal input
-                   (agent-shell-markdown--table-apply-height-scaling input))))
+                   (agent-shell-markdown--table-apply-height-scaling :str input))))
   ;; In batch (no graphic display), even non-ASCII passes through
   ;; unchanged.  The function still returns a string.
   (should (stringp
-           (agent-shell-markdown--table-apply-height-scaling "⚠️ Review"))))
+           (agent-shell-markdown--table-apply-height-scaling :str "⚠️ Review"))))
 
 (ert-deftest agent-shell-markdown-table-measure-line-height-leaves-window-alone ()
   ;; Regression: measuring must not show its buffer in the window, which

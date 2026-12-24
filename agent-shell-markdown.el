@@ -3714,9 +3714,16 @@ its font width or face remapping changes."
           (setq agent-shell-markdown--table-char-pixel-cache (cons key sw))
           sw)))))
 
-(defvar agent-shell-markdown--table-default-line-height nil
-  "Cached default line height in pixels.
-Computed once per session by `agent-shell-markdown--table-char-height-scale'.")
+(defvar agent-shell-markdown--table-line-height-cache nil
+  "Cached (FONT . HEIGHT) of the default line height in pixels.
+FONT is the frame's default font HEIGHT was measured with.  When the
+font changes, `agent-shell-markdown--table-char-height-scale'
+measures HEIGHT again and clears
+`agent-shell-markdown--table-height-scale-cache'.
+
+For example:
+
+  (\"-*-Menlo-regular-normal-normal-*-14-*-*-*-m-0-iso10646-1\" . 16)")
 
 (defconst agent-shell-markdown--table-min-height-scale 0.75
   "Minimum height scale factor.
@@ -3729,13 +3736,23 @@ scripts with tall ascenders/descenders like Arabic (~0.63).")
   "Cache of height scale factors keyed by character.")
 
 (defun agent-shell-markdown--table-measure-line-height (win str)
-  "Return the rendered pixel height of STR as a single line in WIN."
-  (with-temp-buffer
-    (insert str "\n")
-    (cdr (buffer-text-pixel-size nil win))))
+  "Return the rendered pixel height of STR as a single line in WIN.
 
-(defun agent-shell-markdown--table-char-height-scale (char)
-  "Return the display height scale needed for CHAR, or nil if none.
+Measured with WIN's vertical scroll at 0 and restored afterwards, as
+`buffer-text-pixel-size' subtracts it.  For example, \"A\" in a 21
+pixel line measures 21, rather than 9 with WIN scrolled 12 pixels
+into its top line, or -179 when scrolled 200 pixels into an image."
+  (let ((vscroll (window-vscroll win t)))
+    (unwind-protect
+        (progn
+          (set-window-vscroll win 0 t)
+          (with-temp-buffer
+            (insert str "\n")
+            (cdr (buffer-text-pixel-size nil win))))
+      (set-window-vscroll win vscroll t))))
+
+(cl-defun agent-shell-markdown--table-char-height-scale (&key char window)
+  "Return the display height scale needed for CHAR in WINDOW, or nil if none.
 
 Color emoji and CJK glyphs typically render taller than the default
 line height, which makes cells containing them taller than ASCII-only
@@ -3746,33 +3763,49 @@ column lines look broken.  Scaling tall glyphs down via the
 all rows so borders connect cleanly.
 
 The needed scale is just `default-h / char-h' — the factor that
-brings the glyph back to the default height.  Results are cached."
-  (let ((cached (gethash char agent-shell-markdown--table-height-scale-cache
-                         'miss)))
-    (if (eq cached 'miss)
-        (let ((scale
-               (let* ((win (selected-window))
-                      (default-h
-                       (or agent-shell-markdown--table-default-line-height
-                           (setq agent-shell-markdown--table-default-line-height
-                                 (agent-shell-markdown--table-measure-line-height
-                                  win "A"))))
-                      (char-h (agent-shell-markdown--table-measure-line-height
-                               win (string char))))
-                 (when (> char-h default-h)
-                   (let ((ratio (/ (float default-h) char-h)))
-                     (and (>= ratio
-                              agent-shell-markdown--table-min-height-scale)
-                          ratio))))))
-          (puthash char scale agent-shell-markdown--table-height-scale-cache)
-          scale)
-      cached)))
+brings the glyph back to the default height.  Results are cached
+until the default font of WINDOW's frame changes.
 
-(defun agent-shell-markdown--table-apply-height-scaling (str)
+For example, with a 21 pixel default line and 看 measuring 22:
+
+  (agent-shell-markdown--table-char-height-scale
+   :char ?看 :window (selected-window))
+  ;; => 0.9545454545454546"
+  (let ((font (face-font 'default (window-frame window))))
+    (unless (and agent-shell-markdown--table-line-height-cache
+                 (equal font (car agent-shell-markdown--table-line-height-cache)))
+      (clrhash agent-shell-markdown--table-height-scale-cache)
+      (setq agent-shell-markdown--table-line-height-cache
+            (cons font (agent-shell-markdown--table-measure-line-height
+                        window "A"))))
+    (let ((cached (gethash char agent-shell-markdown--table-height-scale-cache
+                           'miss)))
+      (if (eq cached 'miss)
+          (let ((scale
+                 (let ((default-h (cdr agent-shell-markdown--table-line-height-cache))
+                       (char-h (agent-shell-markdown--table-measure-line-height
+                                window (string char))))
+                   (when (> char-h default-h)
+                     (let ((ratio (/ (float default-h) char-h)))
+                       (and (>= ratio
+                                agent-shell-markdown--table-min-height-scale)
+                            ratio))))))
+            (puthash char scale agent-shell-markdown--table-height-scale-cache)
+            scale)
+        cached))))
+
+(cl-defun agent-shell-markdown--table-apply-height-scaling (&key str window)
   "Add display height scaling to tall characters in STR.
 Returns a new string with `display' `(height N)' on glyphs that
 would otherwise cause uneven row heights — emoji, CJK, etc.
-ASCII-only strings short-circuit and are returned unchanged."
+Glyphs are measured in WINDOW, the one showing the table, or the
+selected window without one.  ASCII-only strings short-circuit and
+are returned unchanged.
+
+For example, with a 21 pixel default line and 看 measuring 22:
+
+  (agent-shell-markdown--table-apply-height-scaling :str \"a看\")
+  ;; => #(\"a看\" 1 2 (display (height 0.9545454545454546)))"
   (if (or (not (display-graphic-p))
           (string-match-p (rx bos (* ascii) eos) str))
       str
@@ -3780,14 +3813,15 @@ ASCII-only strings short-circuit and are returned unchanged."
           (len (length str)))
       (dotimes (i len)
         (let* ((ch (seq-elt result i))
-               (scale (agent-shell-markdown--table-char-height-scale ch)))
+               (scale (agent-shell-markdown--table-char-height-scale
+                       :char ch :window window)))
           ;; Also scale a base char that's about to be widened by VS-16
           ;; (forces emoji presentation, which is what makes ⚠ become ⚠️).
           (unless scale
             (when (and (< (1+ i) len)
                        (= (seq-elt result (1+ i)) #xFE0F))
               (setq scale (agent-shell-markdown--table-char-height-scale
-                           #xFE0F))))
+                           :char #xFE0F :window window))))
           (when scale
             (put-text-property i (1+ i) 'display
                                `(height ,scale)
@@ -4352,9 +4386,10 @@ containing emoji/CJK line up with the column's right border."
               (processed-cells nil))
           (dolist (cell cells)
             (let* ((processed (agent-shell-markdown--table-apply-height-scaling
-                               (agent-shell-markdown--table-fit-images
-                                :text (map-elt cell :content)
-                                :window window)))
+                               :str (agent-shell-markdown--table-fit-images
+                                     :text (map-elt cell :content)
+                                     :window window)
+                               :window window))
                    (dw (agent-shell-markdown--table-display-width
                         :str processed :window window)))
               (push processed processed-cells)
@@ -4427,13 +4462,6 @@ Runs without modification hooks, as
     (dolist (property '(keymap cursor-sensor-functions))
       (agent-shell-markdown--add-rear-nonsticky start end property))))
 
-(defun agent-shell-markdown--table-layout-key (window)
-  "Return what a table's layout in WINDOW depends on.
-A cons of the body width and the width of a space, both in pixels, so
-zooming or changing the font outdates a table as resizing does."
-  (cons (window-body-width window t)
-        (agent-shell-markdown--table-char-pixel-width window)))
-
 (defun agent-shell-markdown--render-table (table)
   "Render TABLE by replacing [:start, :end] with the rendered :source.
 
@@ -4465,7 +4493,7 @@ rendered region from inheriting either of our two properties."
          ;; rendered there has no width either: it is laid out on opening.
          (width (and window
                      (not (invisible-p table-start))
-                     (agent-shell-markdown--table-layout-key window)))
+                     (window-body-width window t)))
          (rendered (agent-shell-markdown--render-table-source
                     :source source :window window))
          (carried (agent-shell-markdown--carry-properties table-start)))
@@ -4480,6 +4508,8 @@ rendered region from inheriting either of our two properties."
        `(agent-shell-markdown-frozen t
                                      agent-shell-markdown-table-source ,source
                                      agent-shell-markdown-table-width ,width
+                                     agent-shell-markdown-table-font
+                                     ,(agent-shell-markdown--table-font window)
                                      ;; Mirror the source under the generic property that
                                      ;; `agent-shell-copy-as-markdown' reads, so tables reconstruct
                                      ;; the same way every other block does.
@@ -4487,6 +4517,7 @@ rendered region from inheriting either of our two properties."
                                      rear-nonsticky (agent-shell-markdown-frozen
                                                      agent-shell-markdown-table-source
                                                      agent-shell-markdown-table-width
+                                                     agent-shell-markdown-table-font
                                                      agent-shell-markdown-source)))
       ;; Mirror the per-cell `face' onto `font-lock-face' and mark the
       ;; region fontified, so the rendered table survives font-lock
@@ -4498,17 +4529,32 @@ rendered region from inheriting either of our two properties."
       (put-text-property table-start end 'fontified t)
       (agent-shell-markdown--tag-table :start table-start :end end))))
 
+(defun agent-shell-markdown--table-font (window)
+  "Return the font tables are laid out in for WINDOW, or nil without one.
+
+That is WINDOW's frame default font along with a copy of the current
+buffer's face remapping, which `text-scale-mode' adjusts in place.  For
+example:
+
+  (\"-*-JetBrains Mono-regular-normal-normal-*-16-*-*-*-m-0-iso10646-1\"
+   (default (:height 1.2) default))"
+  (when window
+    (cons (face-font 'default (window-frame window))
+          (copy-tree face-remapping-alist))))
+
 (defun agent-shell-markdown-rerender-tables ()
-  "Re-lay out tables whose stored width no longer matches the display.
+  "Re-lay out tables whose stored width or font no longer matches the display.
 
 Each rendered table carries its markdown on
-`agent-shell-markdown-table-source' and the window pixel width its
-columns were measured against on `agent-shell-markdown-table-width'
+`agent-shell-markdown-table-source', and the window pixel width and
+font its columns were measured against on
+`agent-shell-markdown-table-width' and `agent-shell-markdown-table-font'
 \(see `agent-shell-markdown--render-table').  This re-renders from
-the stashed source, at the current window width, only the tables
-whose stored width differs.  A table first laid out off-screen
-\(string-width) or at another width is realigned once shown, while
-tables already correct for the current width are left untouched.
+the stashed source, at the current window width and font, only the
+tables whose stored width or font differs.  A table first laid out
+off-screen (string-width), at another width or in another font is
+realigned once shown, while tables already correct for the current
+display are left untouched.
 
 Tables inside a collapsed fragment are left stale: long sessions hold
 most of their tables there, and laying out what nobody sees froze Emacs
@@ -4516,10 +4562,12 @@ on every resize.  `agent-shell--enable-realign' calls this again, with
 the buffer narrowed to the fragment, when one opens.
 
 A no-op when the buffer isn't displayed (nothing to measure
-against) or when every table is already at the current width, so it
-is safe to call on display and on resize."
+against) or when every table is already laid out for the current
+display, so it is safe to call on display, on resize and on a font
+change."
   (when-let* ((window (get-buffer-window (current-buffer) t))
-              (width (agent-shell-markdown--table-layout-key window)))
+              (width (window-body-width window t))
+              (font (agent-shell-markdown--table-font window)))
     (let ((regions nil))
       ;; Collect the stale tables' bounds (as markers, so re-rendering
       ;; one doesn't invalidate the others) and stashed source.
@@ -4529,9 +4577,11 @@ is safe to call on display and on resize."
           (while (setq match (text-property-search-forward
                               'agent-shell-markdown-table-source))
             (let ((beg (prop-match-beginning match)))
-              (unless (or (equal width (get-text-property
-                                        beg 'agent-shell-markdown-table-width))
-                          (invisible-p beg))
+              (unless (or (invisible-p beg)
+                          (and (eql width (get-text-property
+                                           beg 'agent-shell-markdown-table-width))
+                               (equal font (get-text-property
+                                            beg 'agent-shell-markdown-table-font))))
                 (push (list (cons :source (get-text-property
                                            beg 'agent-shell-markdown-table-source))
                             (cons :start (copy-marker beg))

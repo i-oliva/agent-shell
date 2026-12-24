@@ -4,10 +4,10 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 1.1.2
+;; Version: 1.1.7
 ;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.21.1"))
 
-(defconst agent-shell--version "1.1.2")
+(defconst agent-shell--version "1.1.7")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
@@ -99,6 +99,7 @@
 (require 'agent-shell-openai)
 (require 'agent-shell-openclaw)
 (require 'agent-shell-opencode)
+(require 'agent-shell-path)
 (require 'agent-shell-pi)
 (require 'agent-shell-project)
 (require 'agent-shell-prompt)
@@ -802,10 +803,33 @@ Can be one of:
 
  \\='graphical: Display header with icon and styled text.
  \\='text: Display simple text-only header.
- nil: Display no header."
+ nil: Display no header.
+ A function: Called with a header model alist, returning the
+   `header-line-format' to display (or nil for none).
+
+The header model alist holds the header's inputs, including
+:buffer-name, :icon-name, :model-name, :thought-level-name,
+:mode-name, :project-name, :session-id, :session-title,
+:context-indicator, :cost-indicator, :busy-indicator-frame,
+:position, :status, :key-hints and :width.  Headers are cached
+per model, so the function should rely on the model alone.
+
+For example, a minimal header showing the agent and session title:
+
+  (setq agent-shell-header-style
+        (lambda (header-model)
+          (concat \" \"
+                  (propertize (map-elt header-model :buffer-name)
+                              \='face \='agent-shell-buffer-name)
+                  (when (map-elt header-model :session-title)
+                    (concat \" ➤ \"
+                            (propertize (map-elt header-model :session-title)
+                                        \='face \='agent-shell-session-title)))
+                  (map-elt header-model :busy-indicator-frame))))"
   :type '(choice (const :tag "Graphical" graphical)
                  (const :tag "Text only" text)
-                 (const :tag "No header" nil))
+                 (const :tag "No header" nil)
+                 (function :tag "Custom function"))
   :group 'agent-shell)
 
 (defcustom agent-shell-show-session-id nil
@@ -1194,10 +1218,10 @@ behavior explicitly."
                         :key-type symbol :value-type sexp))
   :group 'agent-shell)
 
-(defcustom agent-shell-session-restore-verbosity 'minimal
+(defcustom agent-shell-session-restore-verbosity 'first-last
   "How much prior context to show when restoring a session.
 
-  `minimal': Show only the session title (default).  Uses
+  `minimal': Show only the session title.  Uses
              `session/resume' when supported (no message replay),
              so restore is fast and quiet.
   `last':    Use `session/load' and render only the last prompt
@@ -1205,9 +1229,9 @@ behavior explicitly."
              When earlier turns exist, a `truncated history'
              separator is shown above the rendered turn.
   `first-last': Use `session/load' and render only the first and
-             last prompt turns.  When more than two turns exist,
-             a `truncated history' separator is shown between
-             them.
+             last prompt turns (default).  When more than two
+             turns exist, a `truncated history' separator is
+             shown between them.
   `full':    Use `session/load' and replay the entire conversation.
 
 `last', `first-last', and `full' all require the agent to
@@ -1653,7 +1677,9 @@ through to `acp-make-client')."
                            (cons :context-used 0)
                            (cons :context-size 0)
                            (cons :cost-amount 0.0)
-                           (cons :cost-currency nil)))))
+                           (cons :cost-currency nil)))
+        (cons :quota nil)
+        (cons :usage-fragment-request-count nil)))
 
 (defvar-local agent-shell--state
     (agent-shell--make-state))
@@ -3400,6 +3426,8 @@ Flow:
     (map-put! (agent-shell--state) :request-count
               ;; TODO: Make public in shell-maker.
               (shell-maker--current-request-id))
+    ;; A prompted session becomes restorable.
+    (agent-shell--schedule-save-sessions)
     (map-put! (agent-shell--state) :last-activity-time (current-time))
     (cond ((not (map-elt (agent-shell--state) :client))
            ;; Needs a client
@@ -4549,6 +4577,7 @@ Clears STATE's `:expanded-activity-group'."
             :acp-update (map-nested-elt acp-notification '(params update)))
            ;; Update header to reflect new context usage indicator
            (agent-shell--update-header-and-mode-line)
+           (agent-shell--refresh-usage-fragment :state state)
            (agent-shell--emit-event
             :event 'usage-update
             :data (list (cons :usage (map-elt state :usage))
@@ -4615,6 +4644,9 @@ Clears STATE's `:expanded-activity-group'."
           :event 'auth-status-update
           :data (list (cons :auth-status (map-elt state :auth-status))
                       (cons :meta (map-nested-elt acp-notification '(params _meta))))))
+        ((equal (map-elt acp-notification 'method) "quota/status_update")
+         (map-put! state :quota (agent-shell--make-quota (map-elt acp-notification 'params)))
+         (agent-shell--refresh-usage-fragment :state state))
         (acp-logging-enabled
          (agent-shell--update-fragment
           :state state
@@ -5842,8 +5874,9 @@ Returns propertized labels in :status and :title propertized."
                                (map-elt tool-call :raw-input))
                               "question"
                             (map-elt tool-call :kind))))
-           (title (when-let* ((text (agent-shell--shorten-paths
-                                     (map-elt tool-call :title)))
+           (title (when-let* ((text (agent-shell--abbreviate-home
+                                     (agent-shell--shorten-paths
+                                      (map-elt tool-call :title))))
                               ;; Execute commands go to body instead; use description as title.
                               ((not (equal (map-elt tool-call :kind) "execute"))))
                     ;; Strip kind prefix from title to avoid
@@ -5855,8 +5888,9 @@ Returns propertized labels in :status and :title propertized."
                                              (downcase text)))
                         (string-trim-left (substring text (length (map-elt tool-call :kind))))
                       text)))
-           (description (or (agent-shell--shorten-paths
-                             (map-elt tool-call :description))
+           (description (or (agent-shell--abbreviate-home
+                             (agent-shell--shorten-paths
+                              (map-elt tool-call :description)))
                             ;; Fall back to the first line of the command when
                             ;; description is missing for execute tool calls.
                             ;; Claude Code streams the command ahead of its
@@ -5864,7 +5898,8 @@ Returns propertized labels in :status and :title propertized."
                             ;; rather than flash a wrapped command block.
                             (when (equal (map-elt tool-call :kind) "execute")
                               (agent-shell--fit-to-window-line
-                               :text (agent-shell--first-line (map-elt tool-call :title))
+                               :text (agent-shell--abbreviate-home
+                                      (agent-shell--first-line (map-elt tool-call :title)))
                                :buffer (map-elt state :buffer)
                                ;; Indicator, separator and group indent.
                                :reserved (+ (string-width (or status "")) 5)))))
@@ -5884,9 +5919,10 @@ Returns propertized labels in :status and :title propertized."
                         (description
                          (propertize description 'font-lock-face 'default)))))
       `((:status . ,status)
-        (:title . ,(if (and label stats)
-                       (concat label " " stats)
-                     (or label stats)))))))
+        (:title . ,(agent-shell--elide-paths
+                    (if (and label stats)
+                        (concat label " " stats)
+                      (or label stats))))))))
 
 (defun agent-shell--format-plan (entries)
   "Format plan ENTRIES for shell rendering.
@@ -6133,6 +6169,11 @@ Please use 'agent-shell-prompt-busy-frames and unbind old
 variable (see makunbound)"))
   (agent-shell--validate-session-strategy
    (or session-strategy agent-shell-session-strategy))
+  ;; Before this shell's session is saved over them.  Restored shells
+  ;; are left in the background, this shell being the one asked for.
+  (save-current-buffer
+    (save-window-excursion
+      (agent-shell--offer-saved-sessions)))
   (let* ((shell-maker-config (agent-shell--make-shell-maker-config
                               :prompt (map-elt config :shell-prompt)
                               :prompt-regexp (map-elt config :shell-prompt-regexp)))
@@ -6234,6 +6275,7 @@ variable (see makunbound)"))
       (add-hook 'xref-backend-functions #'agent-shell-markdown-xref-backend nil t)
       (agent-shell--update-header-and-mode-line)
       (add-hook 'kill-buffer-hook #'agent-shell--clean-up nil t)
+      (add-hook 'kill-buffer-hook #'agent-shell--schedule-save-sessions nil t)
       (add-hook 'kill-buffer-query-functions
                 #'agent-shell--prompt-queue-confirm-kill-buffer nil t)
       (add-hook 'kill-emacs-query-functions
@@ -6252,6 +6294,7 @@ variable (see makunbound)"))
       (add-hook 'post-self-insert-hook #'agent-shell--continue-list-item nil t)
       (add-hook 'post-command-hook
                 #'agent-shell-markdown--handle-point-in-table nil t)
+      (add-hook 'post-command-hook #'agent-shell--reveal-elided-paths nil t)
       (agent-shell--enable-dnd)
       (yank-media-handler "image/.*" #'agent-shell--yank-media-image)
       (agent-shell--setup-modeline)
@@ -6313,6 +6356,10 @@ variable (see makunbound)"))
        :shell-buffer shell-buffer
        :event 'session-title-changed
        :on-event #'agent-shell--refresh-buffer-name)
+      (agent-shell-subscribe-to
+       :shell-buffer shell-buffer
+       :event 'session-title-changed
+       :on-event #'agent-shell--refresh-headers)
       (agent-shell-subscribe-to
        :shell-buffer shell-buffer
        :event 'status-changed
@@ -6478,6 +6525,40 @@ disturb any type-ahead the user entered while the shell bootstraps."
          :namespace-id "bootstrapping"
          :above-last-prompt t
          args))
+
+(cl-defun agent-shell--update-usage-fragment (&key state)
+  "Show STATE's usage after the turn in :usage-fragment-request-count.
+
+Shown when `agent-shell-show-usage-at-turn-end' is non-nil and
+`agent-shell-usage-format-function' returns something to show.
+Collapsed, it reads as `agent-shell--usage-headline', or \"Usage\" when
+that has nothing to show.  The body is left out when it would only
+repeat the headline (see `agent-shell--usage-needs-body-p').
+
+For example:
+
+  ▶ Context: 27.4% ██░░░░░░ Weekly limit: 16% █░░░░░░░"
+  (when-let* ((agent-shell-show-usage-at-turn-end)
+              (usage (agent-shell--usage-with-quota state))
+              (body (funcall agent-shell-usage-format-function usage))
+              ((not (string-empty-p body))))
+    (agent-shell--update-fragment
+     :state state
+     :block-id (format "%s-usage" (map-elt state :usage-fragment-request-count))
+     :label-left (or (agent-shell--usage-headline usage)
+                     (propertize "Usage" 'font-lock-face 'agent-shell-section-heading))
+     :body (when (agent-shell--usage-needs-body-p usage)
+             body)
+     :expanded agent-shell-usage-expand-by-default
+     :above-last-prompt (not (shell-maker-busy)))))
+
+(cl-defun agent-shell--refresh-usage-fragment (&key state)
+  "Update the last turn's usage fragment from STATE until the next turn starts.
+
+Usage and quota updates often land just after a turn ends."
+  (when-let* ((request-count (map-elt state :usage-fragment-request-count))
+              ((equal request-count (map-elt state :request-count))))
+    (agent-shell--update-usage-fragment :state state)))
 
 (defun agent-shell--tag-untagged-output (start end)
   "Mark chars in [START, END) as `field' `output', skipping tagged ones.
@@ -7400,6 +7481,7 @@ defaulting to the frame width."
     (:more-config-option-count . ,(length (agent-shell--more-config-options state)))
     (:project-name . ,(agent-shell--project-name))
     (:session-id . ,(agent-shell--session-id-indicator))
+    (:session-title . ,(map-nested-elt state '(:session :title)))
     (:width . ,(or width (frame-pixel-width)))
     (:font-height . ,(frame-char-height))
     (:font-family . ,(face-attribute 'default :family))
@@ -7524,7 +7606,12 @@ keeps entries fresh."
       (setq agent-shell--header-cache (make-hash-table :test #'equal)))
     (let ((cache-key (agent-shell--header-cache-key header-model)))
       (or (map-elt agent-shell--header-cache cache-key)
-          (let ((header (agent-shell--render-header-model-uncached header-model)))
+          (let ((header (if (functionp agent-shell-header-style)
+                            ;; A copy, so the function can't alter the
+                            ;; cached last model.
+                            (funcall agent-shell-header-style
+                                     (copy-alist header-model))
+                          (agent-shell--render-header-model-uncached header-model))))
             (map-put! agent-shell--header-cache cache-key header)
             header)))))
 
@@ -7900,8 +7987,20 @@ everything and clear the render cache."
                                (:thought-level . ,(key-description (where-is-internal
                                                                     'agent-shell-set-session-thought-level
                                                                     agent-shell-mode-map t)))))))))
-  (when (memq agent-shell-header-style '(text none nil))
+  (unless (eq agent-shell-header-style 'graphical)
     (force-mode-line-update)))
+
+(defun agent-shell--refresh-headers (&optional _event)
+  "Rebuild the headers of the current shell and its viewport, if any.
+
+Runs on `session-title-changed', so a custom `agent-shell-header-style'
+function showing :session-title follows renames."
+  (agent-shell--update-header-and-mode-line)
+  (when-let* ((viewport-buffer (agent-shell-viewport--buffer
+                                :shell-buffer (current-buffer)
+                                :existing-only t)))
+    (with-current-buffer viewport-buffer
+      (agent-shell-viewport--update-header))))
 
 (defun agent-shell--header-model-refresh-frame (model)
   "Return a copy of MODEL with its busy-indicator frame refreshed.
@@ -9324,7 +9423,9 @@ Falls back to latest session in batch mode (e.g. tests)."
                       :acp-session-id acp-session-id))
   (agent-shell--save-config-options
    :state agent-shell--state
-   :acp-config-options (map-elt acp-response 'configOptions)))
+   :acp-config-options (map-elt acp-response 'configOptions))
+  ;; A resumed or loaded session becomes restorable.
+  (agent-shell--schedule-save-sessions))
 
 (defun agent-shell--create-bootstrapping-placeholders (state)
   "Create placeholder fragments in STATE's `bootstrapping' namespace.
@@ -10828,18 +10929,10 @@ reads the buffer's prompt capabilities."
                      (agent-shell--save-usage :state (agent-shell--state) :acp-usage (map-elt acp-response 'usage)))
                    (let ((success (equal (map-elt acp-response 'stopReason)
                                          "end_turn")))
-                     ;; Display usage box at end of turn if enabled and data available
-                     (when (and success
-                                agent-shell-show-usage-at-turn-end
-                                (agent-shell--usage-has-data-p (map-elt (agent-shell--state) :usage)))
-                       (agent-shell--update-fragment
-                        :state (agent-shell--state)
-                        :block-id (format "%s-usage" (map-elt (agent-shell--state) :request-count))
-                        :label-left (propertize "Usage" 'font-lock-face 'agent-shell-section-heading)
-                        :body (funcall agent-shell-usage-format-function
-                                       (map-elt (agent-shell--state) :usage))
-                        :expanded agent-shell-usage-expand-by-default
-                        :create-new t))
+                     (when success
+                       (map-put! (agent-shell--state) :usage-fragment-request-count
+                                 (map-elt (agent-shell--state) :request-count))
+                       (agent-shell--update-usage-fragment :state (agent-shell--state)))
                      (unless success
                        (agent-shell--update-fragment
                         :state (agent-shell--state)
@@ -13961,7 +14054,13 @@ buffer is killed.  Added to `agent-shell-mode-hook' and
 viewport realign; a same-size window switch also fires the
 buffer-change hook, so first display is covered too.
 
-Tables in collapsed fragments wait until their fragment opens."
+Tables in collapsed fragments wait until their fragment opens.
+
+A font change keeps window sizes, so `text-scale-mode-hook' (buffer
+local), `after-setting-font-hook' (global, run by `set-frame-font'),
+`enable-theme-functions' and `disable-theme-functions' (global, as a
+theme can set the default font) realign too, through
+`agent-shell--realign-on-font-change'."
   (add-hook 'agent-shell-ui-post-expand-fragment-at-point-hook
             #'agent-shell-markdown-rerender-tables 90 t)
   (add-hook 'agent-shell-ui-post-expand-group-hook
@@ -13971,7 +14070,27 @@ Tables in collapsed fragments wait until their fragment opens."
   (add-hook 'window-size-change-functions
             #'agent-shell--realign-on-change nil t)
   (add-hook 'window-buffer-change-functions
-            #'agent-shell--realign-on-change nil t))
+            #'agent-shell--realign-on-change nil t)
+  (add-hook 'text-scale-mode-hook
+            #'agent-shell--realign-on-font-change nil t)
+  (dolist (hook '(after-setting-font-hook
+                  enable-theme-functions
+                  disable-theme-functions))
+    (add-hook hook #'agent-shell--realign-on-font-change)))
+
+(defun agent-shell--realign-on-font-change (&rest _)
+  "Re-align the rendered markdown of every shell window, after a font change.
+
+Ignores its arguments, so it can run from hooks passing the theme,
+such as `enable-theme-functions'.
+
+Schedules `agent-shell--realign-on-change' for each window, which skips
+the ones not showing a shell or viewport.  Tables laid out in another
+font are laid out again, see `agent-shell-markdown-rerender-tables'.
+
+For example, \\[set-frame-font] from JetBrains Mono to Menlo lays out
+the visible shell tables again in Menlo."
+  (walk-windows #'agent-shell--realign-on-change nil t))
 
 (add-hook 'agent-shell-mode-hook #'agent-shell--enable-realign)
 (add-hook 'agent-shell-viewport-view-mode-hook
