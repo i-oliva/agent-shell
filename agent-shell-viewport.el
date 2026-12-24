@@ -453,6 +453,8 @@ Optionally set its PROMPT and RESPONSE."
          prompt)))
     (when response
       (insert response)
+      ;; RESPONSE brings the shell's rendered fragments along.
+      (agent-shell-ui--forget-fragment-ids)
       ;; The shell laid its tables out for its own zoom and window.
       (agent-shell-markdown-rerender-tables))
     ;; Re-render the header from the freshly-cached position.  Without

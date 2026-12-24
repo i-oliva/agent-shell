@@ -210,7 +210,9 @@ O(accumulated-body).  Label-only updates leave the body untouched."
                  ;; it still describes the buffer.
                  (cached (unless create-new
                            (agent-shell-ui--cached-block qualified-id)))
-                 (match (unless (or cached create-new)
+                 (match (unless (or cached create-new
+                                    (not (agent-shell-ui--fragment-may-exist-p
+                                          qualified-id)))
                           (save-mark-and-excursion
                             (goto-char (point-max))
                             (text-property-search-backward
@@ -673,13 +675,14 @@ When NO-UNDO is non-nil, disable undo recording for this operation."
     (let* ((inhibit-read-only t)
            (buffer-undo-list (if no-undo t buffer-undo-list))
            (qualified-id (format "%s-%s" namespace-id block-id))
-           (match (save-mark-and-excursion
-                    (goto-char (point-max))
-                    (text-property-search-backward
-                     'agent-shell-ui-state nil
-                     (lambda (_ state)
-                       (equal (map-elt state :qualified-id) qualified-id))
-                     t))))
+           (match (when (agent-shell-ui--fragment-may-exist-p qualified-id)
+                    (save-mark-and-excursion
+                      (goto-char (point-max))
+                      (text-property-search-backward
+                       'agent-shell-ui-state nil
+                       (lambda (_ state)
+                         (equal (map-elt state :qualified-id) qualified-id))
+                       t)))))
       (when match
         (let ((block-start (prop-match-beginning match))
               (block-end (prop-match-end match)))
@@ -716,10 +719,48 @@ In the form:
          :predicate (lambda (qualified-id property)
                       (equal (map-elt property :qualified-id) qualified-id)))))))
 
-(defvar-local agent-shell-ui--block-cache nil
-  "Markers for the blocks most recently updated in this buffer.
+(defvar-local agent-shell-ui--fragment-ids nil
+  "Hash table whose keys are the qualified-ids this buffer may hold.
 
-Most recent first, for example:
+Nil until first needed.  It holds every id in the buffer, so an id it
+lacks needs no search, which would walk the whole buffer to find
+nothing.  Ids of deleted fragments may linger: they only cost a search.
+
+Whoever inserts already rendered fragments by other means than this file
+must call `agent-shell-ui--forget-fragment-ids'.")
+
+(defun agent-shell-ui--fragment-may-exist-p (qualified-id)
+  "Return nil only when this buffer has no fragment QUALIFIED-ID.
+The first call scans the buffer once; see `agent-shell-ui--fragment-ids'."
+  (unless agent-shell-ui--fragment-ids
+    (let ((ids (make-hash-table :test #'equal)))
+      (save-restriction
+        (widen)
+        (let ((pos (point-min)))
+          (while (< pos (point-max))
+            (when-let* ((id (map-elt (get-text-property pos 'agent-shell-ui-state)
+                                     :qualified-id)))
+              (puthash id t ids))
+            (setq pos (next-single-property-change pos 'agent-shell-ui-state
+                                                   nil (point-max))))))
+      ;; Set only once complete, so a quit cannot leave a partial table.
+      (setq agent-shell-ui--fragment-ids ids)))
+  (gethash qualified-id agent-shell-ui--fragment-ids))
+
+(defun agent-shell-ui--remember-fragment-id (qualified-id)
+  "Record that QUALIFIED-ID is about to be inserted in this buffer.
+Without a table there is nothing to do: the scan building it finds the id."
+  (when agent-shell-ui--fragment-ids
+    (puthash qualified-id t agent-shell-ui--fragment-ids)))
+
+(defun agent-shell-ui--forget-fragment-ids ()
+  "Drop the known fragment ids, so the next lookup scans the buffer again."
+  (setq agent-shell-ui--fragment-ids nil))
+
+(defvar-local agent-shell-ui--block-cache nil
+  "Markers for the blocks most recently used in this buffer.
+
+Most recently used first, for example:
 
   (((:qualified-id . \"3-msg\") (:start . #<marker at 412>)
     (:end . #<marker at 980>))
@@ -767,12 +808,17 @@ check could pass and hand back an inverted range."
               ;; END must be the block's end, not a position inside it.
               ((or (= end (point-max))
                    (not (agent-shell-ui--block-id-at end qualified-id)))))
+    ;; A hit counts as use.  A group header is looked up on every child
+    ;; update but cached once, so otherwise its children push it out.
+    (setq agent-shell-ui--block-cache
+          (cons entry (delq entry agent-shell-ui--block-cache)))
     entry))
 
 (defun agent-shell-ui--cache-block (qualified-id range)
   "Remember RANGE as QUALIFIED-ID's block range in this buffer.
-Replaces any entry already held for QUALIFIED-ID, and drops the oldest
-once more than a handful are cached.  See `agent-shell-ui--block-cache'."
+Replaces any entry already held for QUALIFIED-ID, and drops the least
+recently used once more than a handful are cached.
+See `agent-shell-ui--block-cache'."
   (setq agent-shell-ui--block-cache
         (seq-remove (lambda (entry)
                       (when (equal (map-elt entry :qualified-id)
@@ -866,12 +912,12 @@ happened to share the id could not be mistaken for one."
   "Return (:start :end) of the group header GROUP-QUALIFIED-ID, or nil.
 
 Answered from `agent-shell-ui--block-cache' where possible, and the
-result of a search is recorded there.  The search starts at `point-min',
-so it costs whatever sits above the group, and a collapsed group looks
-its header up several times per child update: without the cache a
-turn's cost grew with everything already in the buffer (issue #757)."
+result of a search is recorded there.  The search starts at `point-max',
+since the groups being updated are the latest ones: from `point-min' each
+new group cost a walk over everything already in the buffer (issue #757)."
   (or (agent-shell-ui--cached-group-header group-qualified-id)
-      (when-let* ((header-p (lambda (_ state)
+      (when-let* (((agent-shell-ui--fragment-may-exist-p group-qualified-id))
+                  (header-p (lambda (_ state)
                               (and (equal (map-elt state :qualified-id)
                                           group-qualified-id)
                                    (eq (map-elt state :kind) 'group))))
@@ -880,8 +926,8 @@ turn's cost grew with everything already in the buffer (issue #757)."
                              ;; A toggle starts on the header itself.
                              (point)
                            (when-let* ((match (save-mark-and-excursion
-                                                (goto-char (point-min))
-                                                (text-property-search-forward
+                                                (goto-char (point-max))
+                                                (text-property-search-backward
                                                  'agent-shell-ui-state nil
                                                  header-p t))))
                              (prop-match-beginning match))))
@@ -1112,6 +1158,7 @@ A group header (MODEL `:kind' `group') gets a fold triangle and no body of
 its own; its children render below it as separate fragments tagged with its
 qualified-id via `:group-qualified-id'.  MODEL `:group-indent' visually
 indents a child's header line under its group header."
+  (agent-shell-ui--remember-fragment-id qualified-id)
   (let* ((block-start (point))
          (kind (map-elt model :kind))
          (group (eq kind 'group))
@@ -1271,7 +1318,8 @@ When NO-UNDO is non-nil, disable undo recording."
            (props `(agent-shell-ui-state ((:qualified-id . ,qualified-id))
                                          read-only t
                                          front-sticky (read-only)))
-           (match (unless create-new
+           (match (when (and (not create-new)
+                             (agent-shell-ui--fragment-may-exist-p qualified-id))
                     (save-mark-and-excursion
                       (goto-char (point-max))
                       (text-property-search-backward
@@ -1280,6 +1328,7 @@ When NO-UNDO is non-nil, disable undo recording."
                          (equal (map-elt state :qualified-id) qualified-id))
                        t)))))
       (when text
+        (agent-shell-ui--remember-fragment-id qualified-id)
         (cond
          ;; Append to existing entry.
          ((and match (not create-new) append)

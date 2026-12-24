@@ -2,6 +2,7 @@
 
 (require 'ert)
 (require 'agent-shell-ui)
+(require 'agent-shell)
 
 ;;; Code:
 
@@ -1632,6 +1633,189 @@ the first one left behind."
                              (buffer-substring-no-properties
                               (map-elt second :start)
                               (map-elt second :end)))))))))))
+
+;;; Known fragment ids
+
+(defun agent-shell-ui-tests--blocks ()
+  "Return the qualified-id of every block in the buffer, in order.
+An id is listed once per separate block carrying it."
+  (let ((pos 1) (ids nil))
+    (save-restriction
+      (widen)
+      (while (< pos (point-max))
+        (when-let* ((id (map-elt (get-text-property pos 'agent-shell-ui-state)
+                                 :qualified-id)))
+          (unless (equal id (car ids))
+            (push id ids)))
+        (setq pos (next-property-change pos nil (point-max)))))
+    (nreverse ids)))
+
+(defun agent-shell-ui-tests--missing-ids ()
+  "Return ids in the buffer that a lookup would wrongly rule out."
+  (seq-remove #'agent-shell-ui--fragment-may-exist-p
+              (agent-shell-ui-tests--blocks)))
+
+(defun agent-shell-ui-tests--block-count (qualified-id)
+  "Return how many separate blocks carry QUALIFIED-ID."
+  (seq-count (lambda (id) (equal id qualified-id))
+             (agent-shell-ui-tests--blocks)))
+
+(defun agent-shell-ui-tests--put (block-id body &optional group-id append)
+  "Render BODY in fragment BLOCK-ID, under GROUP-ID, or APPEND it."
+  (agent-shell-ui-update-fragment
+   (agent-shell-ui-make-fragment-model
+    :namespace-id "ns" :block-id block-id :label-left "run"
+    :label-right block-id :body body
+    :group-id group-id :group-label (and group-id "Activity"))
+   :append append :navigation 'always))
+
+(defmacro agent-shell-ui-tests--counting-steps (&rest body)
+  "Run BODY and return how many intervals its searches for an id visited.
+Only the searches over the whole buffer pass a nil VALUE with a predicate."
+  (declare (indent 0))
+  `(let ((steps 0))
+     (cl-letf* ((backward (symbol-function 'text-property-search-backward))
+                (forward (symbol-function 'text-property-search-forward))
+                (count (lambda (search)
+                         (lambda (property &optional value predicate not-current)
+                           (when (and (eq property 'agent-shell-ui-state)
+                                      (not value) (functionp predicate))
+                             (let ((original predicate))
+                               (setq predicate (lambda (value state)
+                                                 (setq steps (1+ steps))
+                                                 (funcall original value state)))))
+                           (funcall search property value predicate not-current))))
+                ((symbol-function 'text-property-search-backward)
+                 (funcall count backward))
+                ((symbol-function 'text-property-search-forward)
+                 (funcall count forward)))
+       ,@body)
+     steps))
+
+(ert-deftest agent-shell-ui-group-header-stays-cached-under-many-children-test ()
+  "A header read on every child update is not pushed out by the children."
+  (with-temp-buffer
+    (agent-shell-ui-mode 1)
+    (agent-shell-ui-tests--put "first" "body" "grp")
+    (should (= 0 (agent-shell-ui-tests--counting-steps
+                   (dotimes (i 40)
+                     (agent-shell-ui-tests--put (format "c%d" i) "body" "grp")
+                     (agent-shell-ui-tests--put (format "c%d" i) " more" "grp" t)))))
+    (should (agent-shell-ui--cached-group-header "ns-grp"))
+    (should (<= (length agent-shell-ui--block-cache) 8))
+    (should (= 41 (length (agent-shell-ui--group-children
+                           :group-qualified-id "ns-grp"))))))
+
+(ert-deftest agent-shell-ui-new-ids-need-no-search-test ()
+  "New fragments, groups and texts, and absent deletes, skip old content."
+  (with-temp-buffer
+    (agent-shell-ui-mode 1)
+    (dotimes (i 300)
+      (agent-shell-ui-tests--put (format "old%d" i) "body" (format "g%d" (/ i 10))))
+    (should (= 0 (agent-shell-ui-tests--counting-steps
+                   (dotimes (i 20)
+                     (agent-shell-ui-tests--put (format "new%d" i) "body")
+                     (agent-shell-ui-update-text
+                      :namespace-id "ns" :block-id (format "text%d" i) :text "hi")
+                     (agent-shell-ui-delete-fragment
+                      :namespace-id "ns" :block-id (format "absent%d" i))))))
+    ;; A new group's header is looked up again, but it is right at the end.
+    (should (< (agent-shell-ui-tests--counting-steps
+                 (dotimes (i 20)
+                   (agent-shell-ui-tests--put (format "kid%d" i) "body"
+                                              (format "new-group%d" i))))
+               (* 20 12)))
+    ;; An old one is still found, not duplicated.
+    (agent-shell-ui-tests--put "old3" " more" nil t)
+    (should (= 1 (agent-shell-ui-tests--block-count "ns-old3")))))
+
+(ert-deftest agent-shell-ui-known-ids-include-text-rendered-before-test ()
+  "Fragments present before the first lookup are found, narrowed or not."
+  (let ((rendered (with-temp-buffer
+                    (agent-shell-ui-mode 1)
+                    (agent-shell-ui-tests--put "a" "body" "grp")
+                    (agent-shell-ui-tests--put "b" "body")
+                    (buffer-string))))
+    (with-temp-buffer
+      (agent-shell-ui-mode 1)
+      (let ((inhibit-read-only t)) (insert rendered))
+      (save-restriction
+        (narrow-to-region (point-max) (point-max))
+        (should-not (agent-shell-ui--fragment-may-exist-p "ns-none")))
+      (should-not (agent-shell-ui-tests--missing-ids))
+      (agent-shell-ui-tests--put "a" " more" "grp" t)
+      (agent-shell-ui-tests--put "c" "body" "grp")
+      (dolist (id '("ns-a" "ns-b" "ns-c" "ns-grp"))
+        (should (= 1 (agent-shell-ui-tests--block-count id)))))))
+
+(ert-deftest agent-shell-ui-known-ids-follow-viewport-rebuild-test ()
+  "Fragments a viewport page brings along are updated, not duplicated."
+  (let ((page (with-temp-buffer
+                (agent-shell-ui-mode 1)
+                (agent-shell-ui-tests--put "a" "body" "grp")
+                (buffer-string))))
+    (with-temp-buffer
+      (agent-shell-ui-mode 1)
+      (let ((inhibit-read-only t)) (agent-shell-ui-tests--put "other" "body"))
+      (should-not (agent-shell-ui--fragment-may-exist-p "ns-a"))
+      (cl-letf (((symbol-function 'agent-shell-viewport--ensure-buffer) #'ignore)
+                ((symbol-function 'agent-shell-viewport--position) #'ignore)
+                ((symbol-function 'agent-shell-viewport--shell-buffer) #'ignore)
+                ((symbol-function 'agent-shell-viewport--update-header) #'ignore))
+        (agent-shell-viewport--initialize :prompt "hello\n\n" :response page))
+      (should-not (agent-shell-ui-tests--missing-ids))
+      (agent-shell-ui-tests--put "a" " more" "grp" t)
+      (should (= 1 (agent-shell-ui-tests--block-count "ns-a")))
+      (should (= 1 (agent-shell-ui-tests--block-count "ns-grp"))))))
+
+(ert-deftest agent-shell-ui-known-ids-delete-then-reinsert-test ()
+  "A deleted fragment can come back once, and be updated after."
+  (with-temp-buffer
+    (agent-shell-ui-mode 1)
+    (dotimes (_ 3)
+      (agent-shell-ui-tests--put "a" "body")
+      (agent-shell-ui-tests--put "a" " more" nil t)
+      (should (= 1 (agent-shell-ui-tests--block-count "ns-a")))
+      (agent-shell-ui-delete-fragment :namespace-id "ns" :block-id "a")
+      (should (= 0 (agent-shell-ui-tests--block-count "ns-a"))))))
+
+(ert-deftest agent-shell-ui-known-ids-random-operations-test ()
+  "Whatever happens to a buffer, no id in it is ever ruled out."
+  (random "agent-shell-ui-known-ids")
+  (unwind-protect
+      (dotimes (_ 6)
+        (with-temp-buffer
+          (agent-shell-ui-mode 1)
+          (dotimes (_ 150)
+            (let* ((n (random 40))
+                   (id (format "f%d" n))
+                   (group (and (< n 25) (format "g%d" (% n 4)))))
+              (pcase (random 12)
+                ((or 0 1 2 3) (agent-shell-ui-tests--put id "body" group))
+                ((or 4 5) (agent-shell-ui-tests--put id " more" group t))
+                (6 (agent-shell-ui-delete-fragment :namespace-id "ns" :block-id id))
+                (7 (agent-shell-ui-update-text
+                    :namespace-id "ns" :block-id (format "t%d" n)
+                    :text "text" :append (= 0 (random 2))))
+                (8 (agent-shell-ui-set-group-collapsed-by-id
+                    :namespace-id "ns" :block-id (format "g%d" (% n 4))
+                    :collapsed (= 0 (random 2))))
+                (9 (agent-shell-ui-toggle-all-fragments))
+                (10 (agent-shell-ui-collapse-fragment-by-id "ns" id))
+                ;; Erase and rebuild from rendered text, as the viewport does.
+                (11 (when (= 0 (random 4))
+                      (let ((inhibit-read-only t)
+                            (text (buffer-string)))
+                        (erase-buffer)
+                        (when (= 0 (random 2))
+                          (agent-shell-ui-tests--put "f39" "body")
+                          (erase-buffer))
+                        (insert text)
+                        (agent-shell-ui--forget-fragment-ids)))))
+              (should-not (agent-shell-ui-tests--missing-ids))
+              (let ((blocks (agent-shell-ui-tests--blocks)))
+                (should (equal blocks (seq-uniq blocks))))))))
+    (random t)))
 
 ;;; provide
 
